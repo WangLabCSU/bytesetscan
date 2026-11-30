@@ -1,6 +1,7 @@
 [package]
 name = "bytesetscan"
 version = "0.0.1"
+authors = ["Yun <pengyun.me@outlook.com>"]
 edition = "2021"
 rust-version = "1.89"
 description = "SIMD-accelerated byte-set matching with Shufti and Truffle"
