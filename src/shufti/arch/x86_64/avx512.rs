@@ -3,104 +3,83 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-// Requires avx512bw, valid table arrays, any slice length.
+// Forward AVX-512BW entry point. Handles any slice length (including < 64 via masked loads).
 #[target_feature(enable = "avx512bw")]
 pub(in super::super) fn shufti_avx512<const REVERT: bool>(
     low: &[u8; 16],
     high: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: array loads stay within their initialized storage; dispatch
-    // validates CPU support; short inputs are handled before full input loads.
+    // SAFETY: AVX-512BW is enabled and both table arrays are 16 bytes.
     unsafe {
         search512::<REVERT>(
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(low.as_ptr().cast()),
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(high.as_ptr().cast()),
             haystack,
         )
     }
 }
 
+// Forward 64-byte scan:
+// - len <= 64: single masked load touching only `0..len`
+// - len > 64:
+//
+//   haystack: [ masked prefix | ... 64 B aligned loop ... |  final 64 B  ]
+//             ^ptr            ^ptr+start (64 B aligned)   ^ptr+last (len-64)
+//                             |<-- zero overlap -------->|<-- overlap -->|
 #[inline(always)]
 unsafe fn search512<const REVERT: bool>(
     low: __m128i,
     high: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: the entry point establishes AVX-512F/BW support. Masked loads
-    // access only enabled bytes; all full loads below stay inside haystack.
+    // SAFETY: caller verified AVX-512BW support. Masked loads only read memory
+    // where `valid` has a 1 bit; full loads stay inside `haystack`.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
-        // Masked loads let AVX-512 process a short slice without touching
-        // adjacent bytes. Masking the classification result is also necessary:
-        // inactive lanes contain zero, which may itself belong to the needle.
         if len <= 64 {
+            // Build a bitmask with bits 0..len set (`len = 0` -> 0):
+            //   example for len = 3:
+            //     valid:  0b0000...0000_0111   (only loads bytes 0, 1, 2; lanes 3..63 become 0)
+            //     mask &= valid                (clears any false hits from those padded zero lanes)
             let valid = u64::MAX.checked_shr((64 - len) as u32).unwrap_or(0);
-            // Masked 64-byte load: bit i of valid enables memory byte i;
-            // disabled lanes are zero-filled. No 64-byte alignment is required.
-            // Classification is masked again below so zero-filled lanes cannot
-            // be reported even if byte value zero matches the needle.
             let mut mask = mask64::<REVERT>(low, high, _mm512_maskz_loadu_epi8(valid, ptr.cast()));
-            // Discard positions outside the actual input, including any padding
-            // whose zero byte happened to satisfy the selected predicate.
             mask &= valid;
             return if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
                 Some(mask.trailing_zeros() as usize)
             } else {
                 None
             };
         }
+        // 1. If `ptr` is not 64-byte aligned, scan the unaligned prefix with a masked load.
         let mut start = 0;
-        // The low six address bits give the remainder modulo 64. When it is
-        // nonzero, 64 - remainder is the distance to the next 64-byte boundary.
-        // Scan that prefix first; an aligned ptr starts the main loop at 0.
         let misalignment = ptr as usize & 0b00111111;
         if misalignment != 0 {
             start = 64 - misalignment;
             let valid = u64::MAX >> (64 - start);
-            // Masked 64-byte load: bit i of valid enables memory byte i;
-            // disabled lanes are zero-filled. No 64-byte alignment is required.
-            // Classification is masked again below so zero-filled lanes cannot
-            // be reported even if byte value zero matches the needle.
             let mut mask = mask64::<REVERT>(low, high, _mm512_maskz_loadu_epi8(valid, ptr.cast()));
-            // Discard positions outside the actual input, including any padding
-            // whose zero byte happened to satisfy the selected predicate.
             mask &= valid;
             if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
                 return Some(mask.trailing_zeros() as usize);
             }
         }
-        // Subtract the end address's remainder modulo 64 from len. Then
-        // ptr + aligned_end is the last 64-byte boundary at or before its end.
+        // 2. Scan 64-byte-aligned interior blocks up to the last 64-byte boundary.
         let aligned_end = len - (ptr.add(len) as usize & 0b00111111);
         while start < aligned_end {
-            // Load all 64 bytes from the 64-byte-aligned interior position;
-            // the loop bounds also guarantee a complete vector remains.
             let mask = mask64::<REVERT>(low, high, _mm512_load_si512(ptr.add(start).cast()));
             if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
-                // Add this block's start to return a position in the original input.
                 return Some(start + mask.trailing_zeros() as usize);
             }
             start += 64;
         }
+        // 3. If any trailing bytes remain (`start < len`), check the final 64 bytes.
         if start == len {
             return None;
         }
         let last = len - 64;
-        // Load all 64 bytes at this address without an alignment requirement.
-        // The full-vector path keeps the entire read inside haystack.
         let mask = mask64::<REVERT>(low, high, _mm512_loadu_si512(ptr.add(last).cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
-            // Add this block's start to return a position in the original input.
             Some(last + mask.trailing_zeros() as usize)
         } else {
             None
@@ -108,112 +87,87 @@ unsafe fn search512<const REVERT: bool>(
     }
 }
 
-// Reverse entry point. Requires avx512bw, any slice length.
+// Reverse AVX-512BW entry point. Handles any slice length.
 #[target_feature(enable = "avx512bw")]
 pub(in super::super) fn rshufti_avx512<const REVERT: bool>(
     low: &[u8; 16],
     high: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: array loads stay within their initialized storage; dispatch
-    // validates CPU support; short inputs are handled before full input loads.
+    // SAFETY: AVX-512BW is enabled and both table arrays are 16 bytes.
     unsafe {
         rsearch512::<REVERT>(
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(low.as_ptr().cast()),
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(high.as_ptr().cast()),
             haystack,
         )
     }
 }
 
+// Reverse 64-byte scan (walks right -> left):
+// - len < 64:  single masked load touching only `0..len`
+// - len >= 64:
+//
+//   haystack: [  first 64 B  | ... 64 B aligned loop ... | masked suffix ]
+//             ^ptr           ^ptr+first (64 B aligned)   ^ptr+end (64 B aligned)
+//                 |<-- overlap -->|                      |<-- no overlap -->|
 #[inline(always)]
 unsafe fn rsearch512<const REVERT: bool>(
     low: __m128i,
     high: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: the entry point establishes AVX-512F/BW support. Masked loads
-    // touch only enabled bytes; each full load is preceded by a width check.
+    // SAFETY: caller verified AVX-512BW support. Masked loads only read memory
+    // where `valid` has a 1 bit; full loads stay inside `haystack`.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 64 {
+            // Enable bits 0..len and mask out padded zero lanes after classification.
             let valid = u64::MAX.checked_shr((64 - len) as u32).unwrap_or(0);
-            // Masked 64-byte load: bit i of valid enables memory byte i;
-            // disabled lanes are zero-filled. No 64-byte alignment is required.
-            // Classification is masked again below so zero-filled lanes cannot
-            // be reported even if byte value zero matches the needle.
             let mut mask = mask64::<REVERT>(low, high, _mm512_maskz_loadu_epi8(valid, ptr.cast()));
-            // Inactive zero-filled lanes must not appear in either search.
-            // Discard positions outside the actual input, including any padding
-            // whose zero byte happened to satisfy the selected predicate.
             mask &= valid;
             return if mask != 0 {
-                // 63 - leading_zeros locates the highest set bit in this u64,
-                // which identifies the last selected byte lane.
+                // `mask` is u64: highest set bit = 63 - leading_zeros().
                 Some((63 - mask.leading_zeros()) as usize)
             } else {
                 None
             };
         }
 
-        // The end address's remainder modulo 64 is the suffix length after
-        // the preceding 64-byte boundary. Scan those bytes before the aligned
-        // loop; enabling only suffix lanes keeps the load inside the slice.
+        // 1. If `ptr + len` is not 64-byte aligned, peel the trailing `suffix` bytes
+        // with a masked load so the main loop starts on a 64-byte boundary.
         let suffix = ptr.add(len) as usize & 0b00111111;
         let mut end = len - suffix;
         if suffix != 0 {
             let valid = u64::MAX >> (64 - suffix);
-            // Masked 64-byte load: bit i of valid enables memory byte i;
-            // disabled lanes are zero-filled. No 64-byte alignment is required.
-            // Classification is masked again below so zero-filled lanes cannot
-            // be reported even if byte value zero matches the needle.
             let mut mask = mask64::<REVERT>(
                 low,
                 high,
                 _mm512_maskz_loadu_epi8(valid, ptr.add(end).cast()),
             );
-            // Discard positions outside the actual input, including any padding
-            // whose zero byte happened to satisfy the selected predicate.
             mask &= valid;
             if mask != 0 {
-                // 63 - leading_zeros locates the highest set bit in this u64,
-                // which identifies the last selected byte lane.
-                // Add this block's start to return a position in the original input.
                 return Some(end + (63 - mask.leading_zeros()) as usize);
             }
         }
-        // The inner mask gives the start address's remainder modulo 64.
-        // Subtract it from 64 to get the distance to the next boundary.
-        // The outer mask changes 64 to 0 when ptr is already aligned,
-        // so the reverse loop stops at the boundary at or after ptr.
+        // 2. Compute `first`, the offset of the first 64-byte boundary at or after `ptr`
+        // (e.g., `ptr % 64 == 10` -> `first = 54`; `ptr % 64 == 0` -> `& 63` turns 64 into 0).
+        // Walk backwards across aligned 64-byte blocks until `end == first`.
         let first = (64 - (ptr as usize & 0b00111111)) & 0b00111111;
         while end > first {
             end -= 64;
-            // Load all 64 bytes from the 64-byte-aligned interior position;
-            // the loop bounds also guarantee a complete vector remains.
             let mask = mask64::<REVERT>(low, high, _mm512_load_si512(ptr.add(end).cast()));
             if mask != 0 {
-                // 63 - leading_zeros locates the highest set bit in this u64,
-                // which identifies the last selected byte lane.
-                // Add this block's start to return a position in the original input.
                 return Some(end + (63 - mask.leading_zeros()) as usize);
             }
         }
+        // 3. If an unaligned prefix remains (`end > 0`), check the first 64 bytes.
         if end == 0 {
             return None;
         }
-        // len >= 64 guarantees a full prefix; the overlap has already failed.
-        // Load all 64 bytes at this address without an alignment requirement.
-        // The full-vector path keeps the entire read inside haystack.
         let mask = mask64::<REVERT>(low, high, _mm512_loadu_si512(ptr.cast()));
         if mask != 0 {
-            // 63 - leading_zeros locates the highest set bit in this u64,
-            // which identifies the last selected byte lane.
             Some((63 - mask.leading_zeros()) as usize)
         } else {
             None
@@ -221,40 +175,30 @@ unsafe fn rsearch512<const REVERT: bool>(
     }
 }
 
-// Bit i selects byte i: members for find, nonmembers when REVERT is true.
+// Classifies 64 bytes with Shufti and returns a 64-bit mask (bit i = byte i).
+// Same algorithm as `ssse3::mask16`, widened to four 128-bit lanes and using
+// AVX-512 direct-to-mask comparisons (`_mm512_cmp{eq,neq}_epi8_mask`).
 #[inline(always)]
 unsafe fn mask64<const REVERT: bool>(low: __m128i, high: __m128i, bytes: __m512i) -> u64 {
-    // SAFETY: the caller has established AVX-512F/BW support.
+    // SAFETY: caller verified AVX-512BW support.
     unsafe {
-        // set1_epi8 broadcasts 0b00001111 into every byte lane. AND with this
-        // mask extracts each input byte's low nibble as a table index in 0..16.
         let nibble = _mm512_set1_epi8(0b00001111);
-        // shuffle_epi8 performs the low-table lookup independently in each
-        // 128-bit lane. The following broadcast supplies an identical table
-        // to every lane; AND supplies the input bytes' low-nibble indices.
-        let low = _mm512_shuffle_epi8(
-            // Replicate the complete 16-byte low table across the wide register;
-            // this does not merge the shuffle's separate 128-bit lookup domains.
-            _mm512_broadcast_i32x4(low),
-            _mm512_and_si512(bytes, nibble),
-        );
-        // Look up the high nibble in the high table. andnot(a, b) means
-        // (~a) & b: clear each byte's low four bits BEFORE shifting the
-        // 64-bit lanes. This prevents a neighboring byte's low nibble from
-        // spilling into this byte; the resulting indices are exactly b >> 4.
+        // Step 1: look up `low[b & 0x0F]` in each 128-bit lane independently.
+        let low = _mm512_shuffle_epi8(_mm512_broadcast_i32x4(low), _mm512_and_si512(bytes, nibble));
+        // Step 2: look up `high[b >> 4]` (clear low nibbles before 64-bit shift
+        // to avoid cross-byte spill).
         let high = _mm512_shuffle_epi8(
-            // Repeat the 16-byte high table in each 128-bit shuffle lane.
             _mm512_broadcast_i32x4(high),
             _mm512_srli_epi64::<4>(_mm512_andnot_si512(nibble, bytes)),
         );
-        // Intersect the low/high group flags. A nonzero byte is a member.
+        // Step 3: intersect low/high group masks; nonzero means the byte is in the set.
         let member = _mm512_and_si512(low, high);
-        // AVX-512 compares directly into a 64-bit predicate mask. Select
-        // equality for nonmembers or inequality for members; neither needs
-        // a separate movemask or inversion. REVERT is a compile-time choice.
+        // Step 4: compare directly into a 64-bit mask (bit i = byte i).
         if REVERT {
+            // REVERT = true (mismatch): select bytes NOT in the set (`member == 0`).
             _mm512_cmpeq_epi8_mask(member, _mm512_setzero_si512())
         } else {
+            // REVERT = false (find): select bytes IN the set (`member != 0`).
             _mm512_cmpneq_epi8_mask(member, _mm512_setzero_si512())
         }
     }

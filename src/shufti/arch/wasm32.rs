@@ -1,9 +1,16 @@
-// Byte-table lookup reference:
-// https://doc.rust-lang.org/core/arch/wasm32/fn.u8x16_swizzle.html
+// WebAssembly SIMD128 search.
 //
 // WebAssembly linear memory and SIMD128 lanes are always little-endian:
-// `v128_load` maps memory byte i to lane i, and `i8x16_bitmask` maps lane i
-// to bit i of the returned u16 mask.
+// `v128_load` loads memory bytes [b0, b1, ..., b15] into lanes 0..16, and
+// `i8x16_bitmask` packs each lane's top bit into bit i of a u16 mask:
+//
+//   bit:   15  | 14  | ... |  1  |  0
+//   byte:  b15 | b14 | ... | b1  | b0
+//
+// Forward search therefore uses `trailing_zeros()`, and reverse search uses
+// `15 - leading_zeros()` (or `7 - leading_zeros()` for the 8-bit short mask).
+//
+// Reference: https://doc.rust-lang.org/core/arch/wasm32/fn.u8x16_swizzle.html
 
 use core::arch::wasm32::*;
 
@@ -15,59 +22,61 @@ pub(super) fn search<const REVERT: bool>(
     if haystack.len() < 4 {
         return super::search_fallback::<REVERT>(low, high, haystack);
     }
-    // SAFETY: dispatch establishes SIMD support; the check above ensures
-    // at least four input bytes before entering the vector scan.
-    // Table loads and every scan load below stay within initialized slices.
+    // SAFETY: this module is only compiled with `simd128` enabled and `len >= 4`.
+    // Both table arrays are 16 bytes, and `scan` keeps all loads in bounds.
     unsafe {
-        // Load all sixteen table entries into sixteen u8 lanes. No nibble
-        // selection happens during this load; the following lookup uses them.
         let low = v128_load(low.as_ptr().cast());
-        // Load all sixteen table entries into sixteen u8 lanes. No nibble
-        // selection happens during this load; the following lookup uses them.
         let high = v128_load(high.as_ptr().cast());
         scan(haystack, |bytes| {
-            // Classify each input byte independently. The outer bitwise AND
-            // intersects the two lookup results; a nonzero byte means membership.
+            // Classify 16 bytes with Shufti.
+            // For each byte `b` (e.g. `b = 0x42`, low nibble `2`, high nibble `4`):
+            //   1. `low[b & 0x0F]` -> bitmask of groups accepting low nibble `2`.
+            //   2. `high[b >> 4]`  -> single-bit group mask assigned to high nibble `4`.
+            //   3. `lo & hi != 0`  -> `b` belongs to the byte set.
+            //
+            // `u8x16_swizzle(t, idx)` looks up 16 bytes in parallel (values shown as A..P; idx >= 16 -> 0):
+            //   addr (low -> high):  mem[0]  mem[1]  ...  mem[14]  mem[15]
+            //   slot number:           0       1     ...    14       15
+            //   value in `t`:          A       B     ...     O        P
+            //   `idx = [1, 15, ..., 0, 14]` -> result `[B, P, ..., A, O]`
             let flags = v128_and(
-                // Broadcast 0b00001111 into all byte lanes; AND extracts b & 0b00001111.
-                // The byte lookup returns low[b & 0b00001111] for each independent lane.
-                // All indices here are in 0..16. The lookup's out-of-range
-                // zeroing behavior therefore does not participate in classification.
+                // Step 1: mask to low nibble `b & 0x0F` (0..16) and look up `low[lo]`.
                 u8x16_swizzle(low, v128_and(bytes, u8x16_splat(0b00001111))),
-                // Logical right shift acts on individual u8 lanes: each index is
-                // b >> 4, with no spill from neighboring bytes. Look up high[index].
-                // All indices here are in 0..16. The lookup's out-of-range
-                // zeroing behavior therefore does not participate in classification.
+                // Step 2: shift each u8 lane right by 4 to get `b >> 4` (0..16) and look up `high[hi]`.
+                // Both index vectors stay in 0..16, so `u8x16_swizzle` never zeros out-of-range lanes.
                 u8x16_swizzle(high, u8x16_shr(bytes, 4)),
             );
-            // Membership flags are zero for nonmembers and nonzero for members.
-            // Each comparison produces 0b11111111 for a selected byte and
-            // 0b00000000 otherwise, so bitmask can extract its top bit.
+            // Step 3: convert nonzero/zero flags into 0xFF (selected) or 0x00 (ignored) per lane,
+            // then extract bit 7 of each lane into a 16-bit mask (bit i = byte i).
             let zero = u8x16_splat(0b00000000);
             let selected = if REVERT {
-                u8x16_eq(flags, zero) // mismatch: select nonmembers.
+                // REVERT = true (mismatch): select bytes NOT in the set (flags == 0).
+                u8x16_eq(flags, zero)
             } else {
-                u8x16_ne(flags, zero) // find: select members.
+                // REVERT = false (find): select bytes IN the set (flags != 0).
+                u8x16_ne(flags, zero)
             };
-            // Pack the top bit of byte lane i into scalar bit i. For 0b11111111/0b00000000
-            // flags this is a sixteen-bit result with one bit per input byte.
             i8x16_bitmask(selected)
         })
     }
 }
 
+// Forward 16-byte scan:
+// - 4..8 bytes:  two overlapping 4-byte loads (`mask8_overlap`)
+// - 8..16 bytes: two overlapping 8-byte loads (`mask16_overlap`)
+// - >= 16 bytes:
+//
+//   haystack: [  block 1 (16 B)  | ... 16 B aligned loop ... |  block 3 (16 B)  ]
+//             ^ptr               ^ptr+start (16 B aligned)   ^ptr+last (len-16)
+//                  |<-- overlap -->|                         |<-- overlap -->|
 #[inline(always)]
 unsafe fn scan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize> {
-    // Scan an initial unaligned vector,
-    // aligned one-vector loop, then the overlapping suffix.
-    // SAFETY: the entry point establishes SIMD support and len >= 4.
-    // Short inputs use overlapping four-byte or eight-byte loads;
-    // full-vector loads stay inside haystack.
+    // SAFETY: `simd128` is enabled and `len >= 4`. Every load below stays inside
+    // `haystack` (`v128_load` allows unaligned addresses).
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 8 {
-            // The entry point and this branch establish 4 <= len < 8.
             let mask = mask8_overlap(haystack, classify);
             return if mask != 0 {
                 Some(mask.trailing_zeros() as usize)
@@ -76,7 +85,6 @@ unsafe fn scan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize>
             };
         }
         if len < 16 {
-            // SAFETY: 8 <= len < 16; classify returns independent byte flags.
             let mask = mask16_overlap(haystack, classify);
             return if mask != 0 {
                 Some(mask.trailing_zeros() as usize)
@@ -84,39 +92,25 @@ unsafe fn scan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize>
                 None
             };
         }
-        // Read sixteen consecutive input bytes into a vector; this load
-        // does not require a 16-byte-aligned address. The scan bounds
-        // guarantee all sixteen bytes exist.
+        // 1. Check the first 16 bytes (may be unaligned).
         let mask = classify(v128_load(ptr.cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
             return Some(mask.trailing_zeros() as usize);
         }
-        // Masking the low four address bits gives the remainder modulo 16.
-        // 16 - remainder is the distance to the next 16-byte boundary
-        // (16 bytes if already aligned). The initial block was checked,
-        // so any overlap contains only rejected bytes.
+        // 2. Step to the next 16-byte-aligned address (16 bytes ahead if already
+        // aligned). Any bytes re-read from block 1 already failed to match.
         let mut start = 16 - (ptr as usize & 0b00001111);
         let last = len - 16;
         while start < last {
-            // Read sixteen consecutive input bytes into a vector; this load
-            // does not require a 16-byte-aligned address. The scan bounds
-            // guarantee all sixteen bytes exist.
             let mask = classify(v128_load(ptr.add(start).cast()));
             if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
-                // Add this block's start to return a position in the original input.
                 return Some(start + mask.trailing_zeros() as usize);
             }
             start += 16;
         }
-        // Read sixteen consecutive input bytes into a vector; this load
-        // does not require a 16-byte-aligned address. The scan bounds
-        // guarantee all sixteen bytes exist.
+        // 3. Check the final 16 bytes ending at the slice boundary.
         let mask = classify(v128_load(ptr.add(last).cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
-            // Add this block's start to return a position in the original input.
             Some(last + mask.trailing_zeros() as usize)
         } else {
             None
@@ -132,111 +126,78 @@ pub(super) fn rsearch<const REVERT: bool>(
     if haystack.len() < 4 {
         return super::rsearch_fallback::<REVERT>(low, high, haystack);
     }
-    // SAFETY: dispatch establishes SIMD support; the check above ensures
-    // at least four input bytes before entering the vector scan.
-    // Table loads and every scan load below stay within initialized slices.
+    // SAFETY: this module is only compiled with `simd128` enabled and `len >= 4`.
+    // Both table arrays are 16 bytes, and `rscan` keeps all loads in bounds.
     unsafe {
-        // Load all sixteen table entries into sixteen u8 lanes. No nibble
-        // selection happens during this load; the following lookup uses them.
         let low = v128_load(low.as_ptr().cast());
-        // Load all sixteen table entries into sixteen u8 lanes. No nibble
-        // selection happens during this load; the following lookup uses them.
         let high = v128_load(high.as_ptr().cast());
         rscan(haystack, |bytes| {
-            // Classify each input byte independently. The outer bitwise AND
-            // intersects the two lookup results; a nonzero byte means membership.
+            // Same Shufti classification as `search`; returns a 16-bit mask (bit i = byte i).
             let flags = v128_and(
-                // Broadcast 0b00001111 into all byte lanes; AND extracts b & 0b00001111.
-                // The byte lookup returns low[b & 0b00001111] for each independent lane.
-                // All indices here are in 0..16. The lookup's out-of-range
-                // zeroing behavior therefore does not participate in classification.
                 u8x16_swizzle(low, v128_and(bytes, u8x16_splat(0b00001111))),
-                // Logical right shift acts on individual u8 lanes: each index is
-                // b >> 4, with no spill from neighboring bytes. Look up high[index].
-                // All indices here are in 0..16. The lookup's out-of-range
-                // zeroing behavior therefore does not participate in classification.
                 u8x16_swizzle(high, u8x16_shr(bytes, 4)),
             );
-            // Membership flags are zero for nonmembers and nonzero for members.
-            // Each comparison produces 0b11111111 for a selected byte and
-            // 0b00000000 otherwise, so bitmask can extract its top bit.
             let zero = u8x16_splat(0b00000000);
             let selected = if REVERT {
-                u8x16_eq(flags, zero) // mismatch: select nonmembers.
+                u8x16_eq(flags, zero) // mismatch: select nonmembers (flags == 0)
             } else {
-                u8x16_ne(flags, zero) // find: select members.
+                u8x16_ne(flags, zero) // find: select members (flags != 0)
             };
-            // Pack the top bit of byte lane i into scalar bit i. For 0b11111111/0b00000000
-            // flags this is a sixteen-bit result with one bit per input byte.
             i8x16_bitmask(selected)
         })
     }
 }
 
+// Reverse 16-byte scan (walks right -> left; short slices use `mask8/16_overlap`):
+//
+//   haystack: [  block 3 (16 B)  | ... 16 B aligned loop ... |  block 1 (16 B)  ]
+//             ^ptr               ^ptr+end (16 B aligned)     ^ptr+last (len-16)
+//                  |<-- overlap -->|                         |<-- overlap -->|
 #[inline(always)]
 unsafe fn rscan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize> {
-    // Scan an initial unaligned vector,
-    // aligned one-vector loop, then the overlapping prefix.
-    // SAFETY: the entry point establishes SIMD support and len >= 4.
-    // Short inputs use overlapping four-byte or eight-byte loads;
-    // full-vector loads stay inside haystack.
+    // SAFETY: `simd128` is enabled and `len >= 4`. Every load below stays inside
+    // `haystack` (`v128_load` allows unaligned addresses).
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 8 {
-            // The entry point and this branch establish 4 <= len < 8.
             let mask = mask8_overlap(haystack, classify);
             return if mask != 0 {
-                // This mask has eight bits: bit 7 is its highest position.
+                // `mask` is u8: highest set bit = 7 - leading_zeros()
+                // (e.g., bit 2 set -> 0b0000_0100 -> 7 - 5 = 2).
                 Some(7 - mask.leading_zeros() as usize)
             } else {
                 None
             };
         }
         if len < 16 {
-            // SAFETY: 8 <= len < 16; classify returns independent byte flags.
             let mask = mask16_overlap(haystack, classify);
             return if mask != 0 {
+                // `mask` is u16: highest set bit = 15 - leading_zeros().
                 Some(15 - mask.leading_zeros() as usize)
             } else {
                 None
             };
         }
+        // 1. Check the last 16 bytes (may be unaligned).
         let last = len - 16;
-        // Read sixteen consecutive input bytes into a vector; this load
-        // does not require a 16-byte-aligned address. The scan bounds
-        // guarantee all sixteen bytes exist.
         let mask = classify(v128_load(ptr.add(last).cast()));
         if mask != 0 {
-            // 15 - leading_zeros locates the highest set bit in this u16,
-            // which identifies the last selected byte lane.
-            // Add this block's start to return a position in the original input.
             return Some(last + 15 - mask.leading_zeros() as usize);
         }
-        // The end address's low four bits give its remainder modulo 16.
-        // Subtract that remainder from len to round ptr + end down to a
-        // 16-byte boundary. The initial suffix scan covered the skipped bytes.
+        // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
+        // `len >= 16` and remainder <= 15, so `end >= 1` (never underflows).
         let mut end = len - (ptr.add(len) as usize & 0b00001111);
         while end > 16 {
             end -= 16;
-            // Read sixteen consecutive input bytes into a vector; this load
-            // does not require a 16-byte-aligned address. The scan bounds
-            // guarantee all sixteen bytes exist.
             let mask = classify(v128_load(ptr.add(end).cast()));
             if mask != 0 {
-                // 15 - leading_zeros locates the highest set bit in this u16,
-                // which identifies the last selected byte lane.
-                // Add this block's start to return a position in the original input.
                 return Some(end + 15 - mask.leading_zeros() as usize);
             }
         }
-        // Read sixteen consecutive input bytes into a vector; this load
-        // does not require a 16-byte-aligned address. The scan bounds
-        // guarantee all sixteen bytes exist.
+        // 3. Check the first 16 bytes (covers any remaining prefix `0..end`).
         let mask = classify(v128_load(ptr.cast()));
         if mask != 0 {
-            // 15 - leading_zeros locates the highest set bit in this u16,
-            // which identifies the last selected byte lane.
             Some(15 - mask.leading_zeros() as usize)
         } else {
             None
@@ -244,51 +205,58 @@ unsafe fn rscan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize
     }
 }
 
-/// Returns one selected bit per input byte, with higher bits clear.
+/// Classifies a 4..=7 byte slice with two overlapping 4-byte loads, returning
+/// 1 bit per input byte (bit i = byte i) with all bits at or above `len` clear.
 ///
 /// # Safety
-/// `haystack` must contain 4 to 7 bytes. `classify` must classify each byte
+/// `haystack.len()` must be in `4..8`, and `classify` must classify each byte
 /// independently and return its flag in the corresponding bit of the mask.
 #[inline(always)]
 unsafe fn mask8_overlap(haystack: &[u8], classify: impl Fn(v128) -> u16) -> u8 {
-    // SAFETY: this module requires simd128. Both loads read four initialized
-    // bytes within haystack and permit unaligned addresses. The first load
-    // zeroes the other lanes; the second replaces only 32-bit lane 1.
+    // SAFETY: `simd128` is enabled and `4 <= len < 8`, so both 4-byte unaligned
+    // loads stay inside `haystack`. `load32_zero` zeroes lanes 4..16; `load32_lane::<1>`
+    // fills lanes 4..8.
     unsafe {
         let ptr = haystack.as_ptr();
         let last = haystack.len() - 4;
+        // Pack [prefix (0..4) | suffix (last..len) | 8 zero bytes] into one vector.
         let prefix = v128_load32_zero(ptr.cast());
         let bytes = v128_load32_lane::<1>(prefix, ptr.add(last).cast());
-        // For len = 7, lanes 0..7 contain input positions
-        // [0, 1, 2, 3 | 3, 4, 5, 6]. Ignore flags from zero-filled lanes 8..15.
+        // Casting to u8 drops flags from the 8 zero-filled lanes (bits 8..15).
         let mask = classify(bytes) as u8;
-        // Move suffix flags 4..7 to their input positions last..len.
-        // OR merges duplicate flags; all bits above the input remain clear.
+        // Move suffix flags from bits 4..7 to input positions `last..len`.
+        // Example for len = 6 (last = 2):
+        //   mask:      [b5 b4 b3 b2 | b3 b2 b1 b0]  (bits 7..4 | 3..0)
+        //   prefix:    [0  0  0  0  | b3 b2 b1 b0]  (mask & 0x0F)
+        //   >> 4 << 2: [0  0  b5 b4 | b3 b2 0  0 ]  (align suffix to bit 2)
+        //   OR:        [0  0  b5 b4 | b3 b2 b1 b0]  (overlap merged, bits >= len stay 0)
         (mask & 0b0000_1111) | ((mask >> 4) << last)
     }
 }
 
-/// Returns one selected bit per input byte, with higher bits clear.
+/// Classifies an 8..=15 byte slice with two overlapping 8-byte loads, returning
+/// 1 bit per input byte (bit i = byte i) with all bits at or above `len` clear.
 ///
 /// # Safety
-/// `haystack` must contain 8 to 15 bytes. `classify` must classify each byte
+/// `haystack.len()` must be in `8..16`, and `classify` must classify each byte
 /// independently and return its flag in the corresponding bit of the mask.
 #[inline(always)]
 unsafe fn mask16_overlap(haystack: &[u8], classify: impl Fn(v128) -> u16) -> u16 {
-    // SAFETY: this module requires simd128. Both loads read exactly eight
-    // bytes inside haystack, without requiring alignment. The second load
-    // replaces the zero-filled upper half, so all sixteen lanes are initialized.
+    // SAFETY: `simd128` is enabled and `8 <= len < 16`, so both 8-byte unaligned
+    // loads stay inside `haystack` and fill all 16 vector lanes.
     unsafe {
         let ptr = haystack.as_ptr();
         let last = haystack.len() - 8;
+        // Pack [prefix (0..8) | suffix (last..len)] into one 16-byte vector.
         let prefix = v128_load64_zero(ptr.cast());
         let bytes = v128_load64_lane::<1>(prefix, ptr.add(last).cast());
-        // For len = 15 the vector contains input positions
-        // [0, ..., 7 | 7, ..., 14]. Classify both halves in one lookup.
         let mask = classify(bytes);
-        // Bits 0..7 already describe the prefix. Move bits 8..15 down to
-        // positions last..len; duplicate input bytes have identical flags,
-        // so OR merges them. No resulting bit lies at or above len.
+        // Move suffix flags from bits 8..15 to input positions `last..len`.
+        // Example for len = 15 (last = 7):
+        //   mask:      [b14 .. b7 | b7 .. b0]  (bits 15..8 | 7..0)
+        //   prefix:    [0   .. 0  | b7 .. b0]  (mask & 0xFF)
+        //   >> 8 << 7: [0 b14..b8 | b7 0..0 ]  (align suffix to bit 7)
+        //   OR:        [0 b14..b8 | b7 .. b0]  (duplicate b7 merged, bit 15 stays 0)
         (mask & 0b1111_1111) | ((mask >> 8) << last)
     }
 }

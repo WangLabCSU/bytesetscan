@@ -30,28 +30,29 @@ impl ShuftiTable {
     }
 
     fn build(needle: &[u8], ignore_ascii_case: bool) -> Option<Self> {
-        // Group rows with identical low-nibble sets under a shared flag.
+        // How Shufti represents a byte set in two 16-byte arrays (`low` and `high`):
         //
-        // Use needle = b"ABRabr" as a running example. The algorithm accepts
-        // arbitrary u8 values. Split each allowed byte into two parts:
-        //   b >> 4 equals b / 16 and gives the array index h into rows;
-        //   b & 0b00001111 equals b % 16 and gives the low-four-bit value l.
-        // Both are in 0..=15. Each of the 16 rows is a u16 whose 16 bits record
-        // which values of l are allowed. Bits are numbered from zero: bit l
-        // is set exactly when byte h * 16 + l is in needle.
+        //   byte `b`:  | high nibble `h = b >> 4` (0..16) | low nibble `l = b & 0x0F` (0..16) |
+        //                              |                                    |
+        //                              v                                    v
+        //                       `high[h]` (1 group bit)       &       `low[l]` (group bitset)
+        //                                                     |
+        //                                                     +--> nonzero iff `b` is in needle
         //
-        // A has byte value 65: h = 4, l = 1, so set bit 1 of rows[4].
-        // B has byte value 66: h = 4, l = 2, so also set bit 2 of rows[4].
-        // Together they give rows[4] = 0b00000000_00000010 |
-        // 0b00000000_00000100 = 0b00000000_00000110.
-        // After processing b"ABRabr", the nonempty row masks are:
+        // Step 1: Collect a 16-bit low-nibble mask for each high nibble `h` (0..16).
+        // Bit `l` of `rows[h]` is 1 iff byte `(h << 4) | l` is in `needle`.
         //
-        // h | allowed bytes | allowed l | rows[h]
-        // --+---------------+-----------+---------------------
-        // 4 | A, B          | 1, 2      | 0b00000000_00000110
-        // 5 | R             | 2         | 0b00000000_00000100
-        // 6 | a, b          | 1, 2      | 0b00000000_00000110
-        // 7 | r             | 2         | 0b00000000_00000100
+        // Running example: needle = b"ABRabr"
+        //   'A' = 0x41 -> h=4, l=1    'a' = 0x61 -> h=6, l=1
+        //   'B' = 0x42 -> h=4, l=2    'b' = 0x62 -> h=6, l=2
+        //   'R' = 0x52 -> h=5, l=2    'r' = 0x72 -> h=7, l=2
+        //
+        //   h | bytes | allowed `l` | rows[h]
+        //   --+-------+-------------+---------------------
+        //   4 | A, B  | {1, 2}      | 0b0000_0000_0000_0110
+        //   5 | R     | {2}         | 0b0000_0000_0000_0100
+        //   6 | a, b  | {1, 2}      | 0b0000_0000_0000_0110  (same as h=4 -> shares group!)
+        //   7 | r     | {2}         | 0b0000_0000_0000_0100  (same as h=5 -> shares group!)
         let mut rows = [0u16; 16];
 
         let mut i = 0;
@@ -74,22 +75,23 @@ impl ShuftiTable {
         let mut low = [0u8; 16];
         let mut high = [0u8; 16];
 
-        // Rows with exactly the same allowed low values share one group.
-        // patterns[group] stores that group's set of allowed low values.
-        // used counts the groups already created; only patterns[0..used]
-        // contains assigned groups.
+        // Step 2: Deduplicate nonempty rows into at most 8 groups (1 bit per group in a u8).
+        // Only identical `rows[h]` patterns may share a group bit; merging {1, 2} and {2}
+        // would falsely accept 'Q' (0x51: h=5, l=1).
         //
-        // Visiting h in ascending order gives the following for our example:
-        // h | pattern             | group | flag       | action
-        // --+---------------------+-------+------------+-------
-        // 4 | 0b00000000_00000110  | 0     | 0b00000001 | create
-        // 5 | 0b00000000_00000100  | 1     | 0b00000010 | create
-        // 6 | 0b00000000_00000110  | 0     | 0b00000001 | reuse
-        // 7 | 0b00000000_00000100  | 1     | 0b00000010 | reuse
+        // For b"ABRabr":
+        //   h | rows[h] (allowed `l`) | group | flag       | action
+        //   --+-----------------------+-------+------------+-------
+        //   4 | {1, 2}                | 0     | 0b00000001 | new group
+        //   5 | {2}                   | 1     | 0b00000010 | new group
+        //   6 | {1, 2}                | 0     | 0b00000001 | reuse group 0
+        //   7 | {2}                   | 1     | 0b00000010 | reuse group 1
         //
-        // rows[4] and rows[6] both allow low values 1 and 2, so these uppercase
-        // and lowercase bytes share a group. Flag values follow group creation
-        // order; a particular flag is not tied to a fixed ASCII range.
+        // Resulting lookup arrays:
+        //   high[4] = high[6] = 0b01 (group 0)    low[1] = 0b01 (group 0)
+        //   high[5] = high[7] = 0b10 (group 1)    low[2] = 0b11 (groups 0 & 1)
+        //   Check 'B' (0x42): low[2] & high[4] = 0b11 & 0b01 = 0b01 (match)
+        //   Check 'Q' (0x51): low[1] & high[5] = 0b01 & 0b10 = 0b00 (no match)
         let mut patterns = [0u16; 8];
         let mut used = 0usize;
 

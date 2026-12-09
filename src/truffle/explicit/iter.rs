@@ -80,10 +80,15 @@ impl DoubleEndedIterator for TruffleEngineMismatcher<'_, '_> {
 
 impl FusedIterator for TruffleEngineMismatcher<'_, '_> {}
 
-// Keep only the unconsumed interval and its engine. Each step searches the
-// remaining bytes and excludes the returned byte from subsequent searches.
-// Each step calls the borrowed engine's vtable, retaining its selected backend
-// throughout iteration without consulting the automatic dispatch caches.
+// Tracks the unconsumed half-open window `haystack[front..back]` using the
+// borrowed engine's fixed vtable (bypassing the automatic dispatch caches):
+//
+//   haystack: [ ... consumed ... | front .. .. .. .. back | ... consumed ... ]
+//                                  ^next() advances -->   <-- next_back() shrinks^
+//
+// - `next()`      finds `offset` -> yields `index = front + offset`, sets `front = index + 1`
+// - `next_back()` finds `offset` -> yields `index = front + offset`, sets `back  = index`
+// - No match in either direction -> sets `front = back` so both ends stay exhausted.
 struct TruffleEngineIter<'a, 'h, const REVERT: bool> {
     engine: &'a TruffleEngine,
     haystack: &'h [u8],

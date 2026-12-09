@@ -3,81 +3,66 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-// Requires ssse3, valid table arrays, any slice length.
+// Forward SSSE3/SSE4.2 entry point. Handles any slice length.
 #[target_feature(enable = "ssse3")]
 pub(in super::super) fn truffle_ssse3<const REVERT: bool>(
     lower: &[u8; 16],
     upper: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    // Two overlapping four-byte loads require at least four input bytes.
     if haystack.len() < 4 {
         return super::super::search_fallback::<REVERT>(lower, upper, haystack);
     }
-    // SAFETY: dispatch establishes CPU support; the scan handles short inputs.
-    // Both table arrays provide one initialized 16-byte vector.
+    // SAFETY: SSSE3 is enabled, both tables are 16 bytes, and `len >= 4`.
     unsafe {
         search128::<REVERT>(
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(lower.as_ptr().cast()),
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(upper.as_ptr().cast()),
             haystack,
         )
     }
 }
 
-// SSSE3 and SSE4.2 share the initial/aligned/final 16-byte scan.
+// Forward 16-byte scan:
+// - 4..16 bytes: short overlapping loads (`search_short`)
+// - >= 16 bytes:
+//
+//   haystack: [  block 1 (16 B)  | ... 16 B aligned loop ... |  block 3 (16 B)  ]
+//             ^ptr               ^ptr+start (16 B aligned)   ^ptr+last (len-16)
+//                  |<-- overlap -->|                         |<-- overlap -->|
 #[inline(always)]
 unsafe fn search128<const REVERT: bool>(
     lower: __m128i,
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: the entry point establishes SSSE3 support and len >= 4.
-    // The short path is handled before full-width loads.
-    // Aligned interior loads and the final overlapping vector stay in haystack.
+    // SAFETY: caller verified SSSE3 support and `len >= 4`. Every load below
+    // stays inside `haystack`; interior loads use 16-byte-aligned addresses.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 16 {
-            // SAFETY: SSSE3 is enabled and 4 <= len < 16.
             return search_short::<REVERT>(lower, upper, haystack);
         }
-        // Load sixteen consecutive bytes without assuming 16-byte alignment.
-        // The short path or scan bounds guarantee all sixteen are readable.
+        // 1. Check the first 16 bytes (may be unaligned).
         let mask = mask16::<REVERT>(lower, upper, _mm_loadu_si128(ptr.cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
             return Some(mask.trailing_zeros() as usize);
         }
-        // After the first unaligned block, advance to the next boundary.
-        // Each iteration classifies one vector.
-        // Masking the low four address bits gives the remainder modulo 16.
-        // 16 - remainder is the distance to the next 16-byte boundary
-        // (16 bytes if already aligned). The initial block was checked,
-        // so any overlap contains only rejected bytes.
+        // 2. Step to the next 16-byte-aligned address (16 bytes ahead if already
+        // aligned). Any bytes re-read from block 1 already failed to match.
         let mut start = 16 - (ptr as usize & 0b00001111);
         let last = len - 16;
         while start < last {
-            // Load sixteen bytes from the 16-byte-aligned interior address;
-            // the loop excludes positions without a complete input vector.
             let mask = mask16::<REVERT>(lower, upper, _mm_load_si128(ptr.add(start).cast()));
             if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
-                // Add this block's start to return a position in the original input.
                 return Some(start + mask.trailing_zeros() as usize);
             }
             start += 16;
         }
-        // Load sixteen consecutive bytes without assuming 16-byte alignment.
-        // The short path or scan bounds guarantee all sixteen are readable.
+        // 3. Check the final 16 bytes ending at the slice boundary.
         let mask = mask16::<REVERT>(lower, upper, _mm_loadu_si128(ptr.add(last).cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
-            // Add this block's start to return a position in the original input.
             Some(last + mask.trailing_zeros() as usize)
         } else {
             None
@@ -85,78 +70,65 @@ unsafe fn search128<const REVERT: bool>(
     }
 }
 
-// Reverse entry point. Requires SSSE3, valid table arrays, and any slice length.
+// Reverse SSSE3/SSE4.2 entry point. Handles any slice length.
 #[target_feature(enable = "ssse3")]
 pub(in super::super) fn rtruffle_ssse3<const REVERT: bool>(
     lower: &[u8; 16],
     upper: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    // Two overlapping four-byte loads require at least four input bytes.
     if haystack.len() < 4 {
         return super::super::rsearch_fallback::<REVERT>(lower, upper, haystack);
     }
-    // SAFETY: dispatch establishes CPU support; the scan handles short inputs.
-    // Both table arrays provide one initialized 16-byte vector.
+    // SAFETY: SSSE3 is enabled, both tables are 16 bytes, and `len >= 4`.
     unsafe {
         rsearch128::<REVERT>(
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(lower.as_ptr().cast()),
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(upper.as_ptr().cast()),
             haystack,
         )
     }
 }
 
-// Reverse counterpart to the forward scan: unaligned suffix, aligned interior,
-// then an overlapping prefix. The highest set bit identifies the last match.
+// Reverse 16-byte scan (walks right -> left; 4..16 bytes uses `rsearch_short`):
+//
+//   haystack: [  block 3 (16 B)  | ... 16 B aligned loop ... |  block 1 (16 B)  ]
+//             ^ptr               ^ptr+end (16 B aligned)     ^ptr+last (len-16)
+//                  |<-- overlap -->|                         |<-- overlap -->|
 #[inline(always)]
 unsafe fn rsearch128<const REVERT: bool>(
     lower: __m128i,
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: the entry point establishes SSSE3 support and len >= 4.
-    // The short path is handled before full-width loads.
-    // Aligned interior loads and the final overlapping vector stay in haystack.
+    // SAFETY: caller verified SSSE3 support and `len >= 4`. Every load below
+    // stays inside `haystack`; interior loads use 16-byte-aligned addresses.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 16 {
-            // SAFETY: SSSE3 is enabled and 4 <= len < 16.
             return rsearch_short::<REVERT>(lower, upper, haystack);
         }
+        // 1. Check the last 16 bytes (may be unaligned).
         let last = len - 16;
-        // Load sixteen consecutive bytes without assuming 16-byte alignment.
-        // The short path or scan bounds guarantee all sixteen are readable.
         let mask = mask16::<REVERT>(lower, upper, _mm_loadu_si128(ptr.add(last).cast()));
         if mask != 0 {
-            // Zero-extending u16 to u32 adds 16 leading zeros, so 31 - leading_zeros
-            // locates the highest set bit in 0..16 without a 16-bit operand-size prefix.
+            // `mask` is u16 zero-extended to u32 (bits 31..16 are 0), so
+            // `31 - leading_zeros()` gives the highest set bit in 0..16
+            // (e.g., bit 3 set -> 28 leading zeros -> 31 - 28 = 3).
             return Some(last + (31 - (mask as u32).leading_zeros()) as usize);
         }
-        // An already aligned end may cause the initial suffix block to be
-        // checked again.
-        // The end address's low four bits give its remainder modulo 16.
-        // Subtract that remainder from len to round ptr + end down to a
-        // 16-byte boundary. The initial suffix scan covered the skipped bytes.
+        // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
+        // `len >= 16` and remainder <= 15, so `end >= 1` (never underflows).
         let mut end = len - (ptr.add(len) as usize & 0b00001111);
-        // Stop before the next block would start at or before offset zero.
-        // The final unaligned load covers the remaining prefix.
         while end > 16 {
             end -= 16;
-            // Load sixteen bytes from the 16-byte-aligned interior address;
-            // the loop excludes positions without a complete input vector.
             let mask = mask16::<REVERT>(lower, upper, _mm_load_si128(ptr.add(end).cast()));
             if mask != 0 {
                 return Some(end + (31 - (mask as u32).leading_zeros()) as usize);
             }
         }
-        // Load sixteen consecutive bytes without assuming 16-byte alignment.
-        // The short path or scan bounds guarantee all sixteen are readable.
+        // 3. Check the first 16 bytes (covers any remaining prefix `0..end`).
         let mask = mask16::<REVERT>(lower, upper, _mm_loadu_si128(ptr.cast()));
         if mask != 0 {
             Some((31 - (mask as u32).leading_zeros()) as usize)
@@ -177,8 +149,7 @@ pub(super) unsafe fn search_short<const REVERT: bool>(
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: SSSE3 is available and 4 <= len < 16. The length check chooses
-    // four-byte loads for 4..7 bytes and eight-byte loads for 8..15 bytes.
+    // SAFETY: SSSE3 is enabled and `4 <= len < 16`.
     unsafe {
         let len = haystack.len();
         if len < 8 {
@@ -209,13 +180,13 @@ pub(super) unsafe fn rsearch_short<const REVERT: bool>(
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: SSSE3 is available and 4 <= len < 16. The length check chooses
-    // four-byte loads for 4..7 bytes and eight-byte loads for 8..15 bytes.
+    // SAFETY: SSSE3 is enabled and `4 <= len < 16`.
     unsafe {
         let len = haystack.len();
         if len < 8 {
             let mask = mask8_overlap::<REVERT>(lower, upper, haystack);
             return if mask != 0 {
+                // `mask` is u8: highest set bit = 7 - leading_zeros().
                 Some((7 - mask.leading_zeros()) as usize)
             } else {
                 None
@@ -223,6 +194,7 @@ pub(super) unsafe fn rsearch_short<const REVERT: bool>(
         }
         let mask = mask16_overlap::<REVERT>(lower, upper, haystack);
         if mask != 0 {
+            // `mask` is u16: highest set bit = 15 - leading_zeros().
             Some((15 - mask.leading_zeros()) as usize)
         } else {
             None
@@ -230,35 +202,35 @@ pub(super) unsafe fn rsearch_short<const REVERT: bool>(
     }
 }
 
-/// Returns one selected bit per input byte, with higher bits clear.
-/// `REVERT` selects nonmembers; otherwise, the mask selects members.
+/// Classifies a 4..=7 byte slice with two overlapping 4-byte loads, returning
+/// 1 bit per input byte (bit i = byte i) with all bits at or above `len` clear.
 ///
 /// # Safety
 /// The CPU must support SSSE3, and `haystack` must contain 4 to 7 bytes.
 #[inline(always)]
 unsafe fn mask8_overlap<const REVERT: bool>(lower: __m128i, upper: __m128i, haystack: &[u8]) -> u8 {
-    // SAFETY: both unaligned loads read exactly four initialized bytes inside
-    // haystack. Each load zeroes the rest of its register; unpack initializes
-    // all sixteen lanes before mask16 classifies them.
+    // SAFETY: SSSE3 is enabled and `4 <= len < 8`, so both 4-byte unaligned loads
+    // stay inside `haystack`. `_mm_loadu_si32` zero-extends to 128 bits, and
+    // `_mm_unpacklo_epi32` packs [prefix (4 B) | suffix (4 B) | zeros (8 B)].
     unsafe {
         let ptr = haystack.as_ptr();
         let last = haystack.len() - 4;
         let prefix = _mm_loadu_si32(ptr.cast());
         let suffix = _mm_loadu_si32(ptr.add(last).cast());
-        // Interleave the low 32-bit lanes. For len = 7, the first eight bytes
-        // are input positions [0, 1, 2, 3 | 3, 4, 5, 6]; the rest are zero.
+        // Casting to u8 drops flags from the 8 zero-filled lanes (bits 8..15).
         let mask = mask16::<REVERT>(lower, upper, _mm_unpacklo_epi32(prefix, suffix)) as u8;
-        // Casting above discards the eight zero-filled lanes' flags. Keep
-        // prefix bits 0..3, then relocate suffix bits 4..7 to last..len.
-        // The repeated input positions have identical flags, so OR merges them.
-        // The suffix's highest bit lands at last + 3 == len - 1, leaving
-        // bits beyond the input clear for either predicate.
+        // Move suffix flags from bits 4..7 to input positions `last..len`.
+        // Example for len = 6 (last = 2):
+        //   mask:      [b5 b4 b3 b2 | b3 b2 b1 b0]  (bits 7..4 | 3..0)
+        //   prefix:    [0  0  0  0  | b3 b2 b1 b0]  (mask & 0x0F)
+        //   >> 4 << 2: [0  0  b5 b4 | b3 b2 0  0 ]  (align suffix to bit 2)
+        //   OR:        [0  0  b5 b4 | b3 b2 b1 b0]  (overlap merged, bits >= len stay 0)
         (mask & 0b0000_1111) | ((mask >> 4) << last)
     }
 }
 
-/// Returns one selected bit per input byte, with higher bits clear.
-/// `REVERT` selects nonmembers; otherwise, the mask selects members.
+/// Classifies an 8..=15 byte slice with two overlapping 8-byte loads, returning
+/// 1 bit per input byte (bit i = byte i) with all bits at or above `len` clear.
 ///
 /// # Safety
 /// The CPU must support SSSE3, and `haystack` must contain 8 to 15 bytes.
@@ -268,46 +240,47 @@ unsafe fn mask16_overlap<const REVERT: bool>(
     upper: __m128i,
     haystack: &[u8],
 ) -> u16 {
-    // SAFETY: the caller establishes SSSE3 support and 8 <= len < 16.
-    // The loads read exactly haystack[0..8] and haystack[len - 8..len].
-    // Each reads eight bytes without requiring alignment, despite taking a
-    // __m128i pointer. Their values and both table vectors are initialized,
-    // so the combined vector meets mask16's requirements.
+    // SAFETY: SSSE3 is enabled and `8 <= len < 16`, so both 8-byte unaligned loads
+    // stay inside `haystack` and fill all 16 lanes via `_mm_unpacklo_epi64`.
     unsafe {
         let last = haystack.len() - 8;
+        // Pack [prefix (0..8) | suffix (last..len)] into one 16-byte vector.
         let prefix = _mm_loadl_epi64(haystack.as_ptr().cast());
         let suffix = _mm_loadl_epi64(haystack.as_ptr().add(last).cast());
-        // Put the prefix in the lower eight lanes and the suffix in the upper
-        // eight. For 15 bytes, input positions are [0, ..., 7 | 7, ..., 14]:
-        // position 7 occurs twice in the vector.
         let bytes = _mm_unpacklo_epi64(prefix, suffix);
         let mask = mask16::<REVERT>(lower, upper, bytes);
-        // Low eight flags already have their input positions. Move the suffix
-        // flags down to its actual starting position, len - 8, then combine.
-        // Duplicate bytes have identical flags, so OR preserves membership.
-        // The suffix's highest bit lands at last + 7 == len - 1, leaving
-        // bits beyond the input clear for either predicate.
+        // Move suffix flags from bits 8..15 to input positions `last..len`.
+        // Example for len = 15 (last = 7):
+        //   mask:      [b14 .. b7 | b7 .. b0]  (bits 15..8 | 7..0)
+        //   prefix:    [0   .. 0  | b7 .. b0]  (mask & 0xFF)
+        //   >> 8 << 7: [0 b14..b8 | b7 0..0 ]  (align suffix to bit 7)
+        //   OR:        [0 b14..b8 | b7 .. b0]  (duplicate b7 merged, bit 15 stays 0)
         (mask & 0b1111_1111) | ((mask >> 8) << last)
     }
 }
 
-/// Returns one selected bit per byte lane, starting at bit zero.
-/// `REVERT` selects nonmembers; otherwise, the mask selects members.
+/// Classifies 16 bytes with Truffle and returns a 16-bit mask (bit i = byte i).
+///
+/// Truffle stores a 256-bit membership bitmap across two 16-byte tables:
+/// - `lower[0..16]` covers bytes `0x00..=0x7F` (bit 7 == 0)
+/// - `upper[0..16]` covers bytes `0x80..=0xFF` (bit 7 == 1)
+///
+/// Example for `b = 0xC1` (`0b1100_0001`):
+/// 1. `PSHUFB(lower, 0xC1)` -> `0` (index bit 7 is 1, so PSHUFB zeroes the lane).
+/// 2. `PSHUFB(upper, 0xC1 ^ 0x80 = 0x41)` -> `upper[1]` (bit 7 cleared, low nibble = 1).
+/// 3. `lower | upper` -> `upper[1]` (no branch or blend needed!).
+/// 4. `bits[(0xC1 >> 4) & 0x7F]` -> `bits[12] = 1 << (12 & 7) = 0b0001_0000`.
+/// 5. `(upper[1] & 0b0001_0000) == 0b0001_0000` iff `0xC1` is in the byte set.
 ///
 /// # Safety
 /// The CPU must support SSSE3.
 #[inline(always)]
 unsafe fn mask16<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m128i) -> u16 {
-    // SAFETY: the caller establishes SSSE3 support, including when inlined
-    // into an AVX2 entry point. All inputs are initialized vector values;
-    // the shuffles, shifts and comparisons perform no pointer-based reads.
+    // SAFETY: caller verified SSSE3 support (also holds when inlined into AVX2).
     unsafe {
-        // set1_epi8(0b10000000u8 as i8) repeats the bit pattern 0b10000000 in every byte.
-        // This is the shuffle index's zeroing bit, not a signed comparison.
         let top = _mm_set1_epi8(0b1000_0000u8 as i8);
-        // Pack [1 << 0, ..., 1 << 7] in x86 little-endian byte order.
-        // Broadcasting the packed u64 gives each 16-byte shuffle lane two
-        // copies of the table; index h returns 1 << (h & 0b00000111).
+        // Two copies of [1<<0, ..., 1<<7] in one 16-byte register, mapping
+        // high nibble `h` (0..16) to bit mask `1 << (h & 7)`.
         let bits = _mm_set1_epi64x(u64::from_le_bytes([
             1 << 0,
             1 << 1,
@@ -318,37 +291,31 @@ unsafe fn mask16<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m1
             1 << 6,
             1 << 7,
         ]) as i64);
-        // PSHUFB selects table[byte & 0b00001111] unless index bit 7 is set,
-        // in which case it returns zero. Thus this lookup contributes only
-        // for bytes below 128. On wide vectors, broadcast repeats the full
-        // 16-byte table in each independent 128-bit shuffle lane.
+        // Step 1: PSHUFB (`_mm_shuffle_epi8`) zeroes the lane whenever index bit 7 is 1,
+        // and looks up `table[index & 0x0F]` when bit 7 is 0 (ignoring bits 6..4):
+        //
+        //   input `b`      | bit 7 | PSHUFB(lower, b) | PSHUFB(upper, b ^ 0x80) | OR result
+        //   ---------------+-------+------------------+-------------------------+----------
+        //   0x41 ('A',<128)|   0   | lower[1]         | 0 (bit 7 flipped to 1)  | lower[1]
+        //   0xC1 (>= 128)  |   1   | 0 (bit 7 is 1)   | upper[1] (flipped to 0) | upper[1]
         let lower = _mm_shuffle_epi8(lower, bytes);
-        // XOR with 0b10000000 toggles only the index's top bit, preserving the
-        // low-nibble table index. This shuffle now contributes only for
-        // bytes at least 128; exactly one of lower/upper can be nonzero.
         let upper = _mm_shuffle_epi8(upper, _mm_xor_si128(bytes, top));
-        // srli_epi64 shifts 64-bit lanes, not individual bytes. Its low
-        // four output bits still equal this byte's high nibble; higher bits
-        // may come from the next byte. andnot(top, shifted) clears bit 7
-        // to prevent accidental PSHUFB zeroing; PSHUFB ignores bits 4..6.
+        // Step 2: compute `b >> 4` via 64-bit shift, then clear bit 7 (`andnot(0x80, ...)`):
+        //   adjacent bytes [b0=0x42, b1=0x53] -> LE u16 0x5342 >> 4 = 0x0534
+        //   low byte = 0x34 = 0b0011_0100: bits 6..4 hold neighbor spill (ignored by PSHUFB),
+        //   bit 7 is cleared to 0 (prevents PSHUFB zeroing), and bits 3..0 = 4 (`b0 >> 4`).
         let index = _mm_andnot_si128(top, _mm_srli_epi64::<4>(bytes));
-        // Shuffle the repeated powers of two by the high nibble. This
-        // produces the membership bit 1 << ((byte >> 4) & 0b00000111) in every lane.
-        // For 0b11000001 the upper table supplies entry 1 and selected is 0b00010000.
         let selected = _mm_shuffle_epi8(bits, index);
-        // OR combines the mutually exclusive lower/upper lookup results;
-        // AND retains only the single membership bit chosen for this byte.
+        // Step 3: OR the mutually exclusive `lower`/`upper` bytes, then test `selected`'s bit.
         let member = _mm_and_si128(_mm_or_si128(lower, upper), selected);
-        // selected contains exactly one nonzero bit in every lane. AND above
-        // therefore leaves either zero or that same bit, including bit 7.
-        // Compare with zero for nonmembers, or with selected for members.
-        // Both paths produce all-one/all-zero bytes without a separate NOT.
+        // Step 4: `member` is either `0` (not in set) or equal to `selected` (in set,
+        // including when `selected == 0x80` where signed `cmpgt(member, 0)` would fail).
         let matches = if REVERT {
-            _mm_cmpeq_epi8(member, _mm_setzero_si128())
+            _mm_cmpeq_epi8(member, _mm_setzero_si128()) // mismatch: member == 0 -> 0xFF
         } else {
-            _mm_cmpeq_epi8(member, selected)
+            _mm_cmpeq_epi8(member, selected) // find: member == selected -> 0xFF
         };
-        // Pack the top bit of each comparison result into its byte-position bit.
+        // Step 5: pack bit 7 of each byte lane into bits 0..15.
         _mm_movemask_epi8(matches) as u16
     }
 }

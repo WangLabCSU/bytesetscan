@@ -80,10 +80,14 @@ impl DoubleEndedIterator for ShuftiMismatcher<'_, '_> {
 
 impl FusedIterator for ShuftiMismatcher<'_, '_> {}
 
-// Keep only the unconsumed interval and its matcher. Each step searches the
-// remaining bytes and excludes the returned byte from subsequent searches.
-// No SIMD masks or backend choices are retained here; search/rsearch use their
-// existing dispatch caches.
+// Tracks the unconsumed half-open window `haystack[front..back]`:
+//
+//   haystack: [ ... consumed ... | front .. .. .. .. back | ... consumed ... ]
+//                                  ^next() advances -->   <-- next_back() shrinks^
+//
+// - `next()`      finds `offset` -> yields `index = front + offset`, sets `front = index + 1`
+// - `next_back()` finds `offset` -> yields `index = front + offset`, sets `back  = index`
+// - No match in either direction -> sets `front = back` so both ends stay exhausted.
 struct ShuftiIter<'a, 'h, const REVERT: bool> {
     matcher: &'a Shufti,
     haystack: &'h [u8],

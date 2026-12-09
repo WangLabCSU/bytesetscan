@@ -113,9 +113,12 @@ impl Shufti {
         let high = self.table.high();
         #[cfg(target_has_atomic = "ptr")]
         {
-            // Generic instantiations share local statics, so find and mismatch
-            // still need separate caches. Only function pointers are published;
-            // Relaxed ordering suffices because no other mutable state is shared.
+            // Lazy one-time dispatch via `AtomicPtr`:
+            //   1st call:   cache holds `detect` -> detects best backend -> stores kernel fn ptr -> runs it
+            //   later calls: cache holds kernel fn ptr -> loads & calls it directly
+            // Separate statics (`FIND` / `MISMATCH`) are needed because const-generic
+            // instantiations share local statics. `Relaxed` suffices since only an
+            // immutable function pointer is published.
             static FIND: AtomicPtr<()> = AtomicPtr::new(detect::<false> as *mut ());
             static MISMATCH: AtomicPtr<()> = AtomicPtr::new(detect::<true> as *mut ());
 

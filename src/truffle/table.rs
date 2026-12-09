@@ -23,13 +23,20 @@ impl TruffleTable {
     }
 
     fn build(needle: &[u8], ignore_ascii_case: bool) -> Self {
-        // Split each byte as [s hhh llll]: s selects lower (0) or upper (1),
-        // llll selects one of 16 entries, and hhh selects one of its 8 bits.
-        // Each of the 256 byte values therefore has its own membership bit.
+        // How Truffle maps all 256 byte values into two 16-byte bitmaps (`lower` and `upper`):
         //
-        // Entries store membership flags, not character codes. Even lower
-        // can contain 0b1000_0000: 'p' = 0b0111_0000 sets bit 7 of lower[0],
-        // although the character's own top bit is zero.
+        //   byte `b`:  | bit 7 | bits 6..4 | bits 3..0 |
+        //              |   s   |    hhh    |   llll    |
+        //                  |         |           |
+        //                  |         |           +--> array index in 0..16
+        //                  |         +--------------> bit position in 0..8 (`1 << hhh`)
+        //                  +------------------------> half: 0 -> `lower`, 1 -> `upper`
+        //
+        // Examples:
+        //   'A'  = 0x41 = 0_100_0001 -> lower[1] |= 1 << 4 (`0b0001_0000`)
+        //   'a'  = 0x61 = 0_110_0001 -> lower[1] |= 1 << 6 (`0b0100_0000`)
+        //   'p'  = 0x70 = 0_111_0000 -> lower[0] |= 1 << 7 (`0b1000_0000`)
+        //   0xC1        = 1_100_0001 -> upper[1] |= 1 << 4 (`0b0001_0000`)
         let mut lower = [0; 16];
         let mut upper = [0; 16];
         let mut i = 0;

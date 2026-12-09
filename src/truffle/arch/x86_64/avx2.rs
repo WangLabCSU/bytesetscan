@@ -5,6 +5,8 @@ use core::arch::x86_64::*;
 
 use super::ssse3::{rsearch_short, search_short};
 
+/// Forward AVX2 entry point. Handles any slice length.
+///
 /// # Safety
 /// The CPU must support AVX2.
 #[target_feature(enable = "avx2")]
@@ -13,86 +15,69 @@ pub(in super::super) fn truffle_avx2<const REVERT: bool>(
     upper: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    // Two overlapping four-byte loads require at least four input bytes.
     if haystack.len() < 4 {
         return super::super::search_fallback::<REVERT>(lower, upper, haystack);
     }
-    // SAFETY: dispatch establishes CPU support; the scan handles short inputs.
-    // Both table arrays provide one initialized 16-byte vector.
+    // SAFETY: AVX2 is enabled, both tables are 16 bytes, and `len >= 4`.
     unsafe {
         search::<REVERT>(
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(lower.as_ptr().cast()),
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(upper.as_ptr().cast()),
             haystack,
         )
     }
 }
 
+// Forward AVX2 scan:
+// - 4..16 bytes:  short overlapping loads (`search_short`)
+// - 16..32 bytes: two overlapping 16-byte loads (`mask32_overlap`)
+// - >= 32 bytes:
+//
+//   haystack: [  block 1 (32 B)  | ... 32 B aligned loop ... |  block 3 (32 B)  ]
+//             ^ptr               ^ptr+start (32 B aligned)   ^ptr+last (len-32)
+//                  |<-- overlap -->|                         |<-- overlap -->|
 #[inline(always)]
 unsafe fn search<const REVERT: bool>(
     lower: __m128i,
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: the entry point establishes AVX2 support and len >= 4.
-    // The short path is handled before full-width loads.
-    // Aligned interior loads and the final overlapping vector stay in haystack.
+    // SAFETY: caller verified AVX2 support (which implies SSSE3) and `len >= 4`.
+    // Every load below stays inside `haystack`; interior loads are 32-byte aligned.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 16 {
-            // SAFETY: 4 <= len < 16. AVX2 provides the
-            // SSSE3 instructions used by this shared, inlined short-input scan.
             return search_short::<REVERT>(lower, upper, haystack);
         }
         if len < 32 {
-            // SAFETY: the preceding branch excludes len < 16. Both overlapping
-            // 16-byte loads fit in this 16..31-byte input; AVX2 is enabled.
             let mask = mask32_overlap::<REVERT>(lower, upper, haystack);
             return if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
                 Some(mask.trailing_zeros() as usize)
             } else {
                 None
             };
         }
 
-        // Read the 32 bytes starting here without requiring alignment.
-        // Overlapping end loads still end exactly at the slice boundary.
+        // 1. Check the first 32 bytes (may be unaligned).
         let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
             return Some(mask.trailing_zeros() as usize);
         }
-        // After the first unaligned block, advance to the next boundary.
-        // Each iteration classifies one vector.
-        // Masking the low five address bits gives the remainder modulo 32.
-        // 32 - remainder is the distance to the next 32-byte boundary
-        // (32 bytes if already aligned). The initial block was checked,
-        // so any overlap contains only rejected bytes.
+        // 2. Step to the next 32-byte-aligned address (32 bytes ahead if already
+        // aligned). Any bytes re-read from block 1 already failed to match.
         let mut start = 32 - (ptr as usize & 0b00011111);
         let last = len - 32;
         while start < last {
-            // Read 32 bytes from the 32-byte-aligned interior address selected
-            // by start/end; an aligned load still needs the full vector in bounds.
             let mask = mask32::<REVERT>(lower, upper, _mm256_load_si256(ptr.add(start).cast()));
             if mask != 0 {
-                // The lowest set bit identifies the first selected lane.
-                // Add this block's start to return a position in the original input.
                 return Some(start + mask.trailing_zeros() as usize);
             }
             start += 32;
         }
-        // Read the 32 bytes starting here without requiring alignment.
-        // Overlapping end loads still end exactly at the slice boundary.
+        // 3. Check the final 32 bytes ending at the slice boundary.
         let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.add(last).cast()));
         if mask != 0 {
-            // The lowest set bit identifies the first selected lane.
-            // Add this block's start to return a position in the original input.
             Some(last + mask.trailing_zeros() as usize)
         } else {
             None
@@ -100,100 +85,74 @@ unsafe fn search<const REVERT: bool>(
     }
 }
 
-// Reverse entry point. Requires AVX2, valid table arrays, and any slice length.
+// Reverse AVX2 entry point. Handles any slice length.
 #[target_feature(enable = "avx2")]
 pub(in super::super) fn rtruffle_avx2<const REVERT: bool>(
     lower: &[u8; 16],
     upper: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    // Two overlapping four-byte loads require at least four input bytes.
     if haystack.len() < 4 {
         return super::super::rsearch_fallback::<REVERT>(lower, upper, haystack);
     }
-    // SAFETY: dispatch establishes CPU support; the scan handles short inputs.
-    // Both table arrays provide one initialized 16-byte vector.
+    // SAFETY: AVX2 is enabled, both tables are 16 bytes, and `len >= 4`.
     unsafe {
         rsearch::<REVERT>(
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(lower.as_ptr().cast()),
-            // Load the 16 initialized table entries into one register; the
-            // array has byte alignment, so use the unaligned load intrinsic.
             _mm_loadu_si128(upper.as_ptr().cast()),
             haystack,
         )
     }
 }
 
-// Reverse counterpart to the forward scan: unaligned suffix, aligned interior,
-// then an overlapping prefix. The highest set bit identifies the last match.
+// Reverse AVX2 scan (walks right -> left; < 32 B uses `rsearch_short`/`mask32_overlap`):
+//
+//   haystack: [  block 3 (32 B)  | ... 32 B aligned loop ... |  block 1 (32 B)  ]
+//             ^ptr               ^ptr+end (32 B aligned)     ^ptr+last (len-32)
+//                  |<-- overlap -->|                         |<-- overlap -->|
 #[inline(always)]
 unsafe fn rsearch<const REVERT: bool>(
     lower: __m128i,
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: the entry point establishes AVX2 support and len >= 4.
-    // The short path is handled before full-width loads.
-    // Aligned interior loads and the final overlapping vector stay in haystack.
+    // SAFETY: caller verified AVX2 support (which implies SSSE3) and `len >= 4`.
+    // Every load below stays inside `haystack`; interior loads are 32-byte aligned.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 16 {
-            // SAFETY: 4 <= len < 16. AVX2 provides the
-            // SSSE3 instructions used by this shared, inlined short-input scan.
             return rsearch_short::<REVERT>(lower, upper, haystack);
         }
         if len < 32 {
-            // SAFETY: the preceding branch excludes len < 16. Both overlapping
-            // 16-byte loads fit in this 16..31-byte input; AVX2 is enabled.
             let mask = mask32_overlap::<REVERT>(lower, upper, haystack);
             return if mask != 0 {
-                // 31 - leading_zeros locates the highest set bit in this u32,
-                // which identifies the last selected byte lane.
+                // `mask` is u32: highest set bit = 31 - leading_zeros().
                 Some((31 - mask.leading_zeros()) as usize)
             } else {
                 None
             };
         }
 
+        // 1. Check the last 32 bytes (may be unaligned).
         let last = len - 32;
-        // Read the 32 bytes starting here without requiring alignment.
-        // Overlapping end loads still end exactly at the slice boundary.
         let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.add(last).cast()));
         if mask != 0 {
-            // 31 - leading_zeros locates the highest set bit in this u32,
-            // which identifies the last selected byte lane.
-            // Add this block's start to return a position in the original input.
             return Some(last + (31 - mask.leading_zeros()) as usize);
         }
-        // An already aligned end may cause the initial suffix block to be
-        // checked again.
-        // The end address's low five bits give its remainder modulo 32.
-        // Subtract that remainder from len to round ptr + end down to a
-        // 32-byte boundary. The initial suffix scan covered the skipped bytes.
+        // 2. Round `ptr + len` down to a 32-byte boundary and walk backwards.
+        // `len >= 32` and remainder <= 31, so `end >= 1` (never underflows).
         let mut end = len - (ptr.add(len) as usize & 0b00011111);
-        // Stop before the next block would start at or before offset zero.
-        // The final unaligned load covers the remaining prefix.
         while end > 32 {
             end -= 32;
-            // Read 32 bytes from the 32-byte-aligned interior address selected
-            // by start/end; an aligned load still needs the full vector in bounds.
             let mask = mask32::<REVERT>(lower, upper, _mm256_load_si256(ptr.add(end).cast()));
             if mask != 0 {
-                // 31 - leading_zeros locates the highest set bit in this u32,
-                // which identifies the last selected byte lane.
-                // Add this block's start to return a position in the original input.
                 return Some(end + (31 - mask.leading_zeros()) as usize);
             }
         }
-        // Read the 32 bytes starting here without requiring alignment.
-        // Overlapping end loads still end exactly at the slice boundary.
+        // 3. Check the first 32 bytes (covers any remaining prefix `0..end`).
         let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.cast()));
         if mask != 0 {
-            // 31 - leading_zeros locates the highest set bit in this u32,
-            // which identifies the last selected byte lane.
             Some((31 - mask.leading_zeros()) as usize)
         } else {
             None
@@ -201,8 +160,8 @@ unsafe fn rsearch<const REVERT: bool>(
     }
 }
 
-/// Returns one selected bit per input byte, with higher bits clear.
-/// `REVERT` selects nonmembers; otherwise, the mask selects members.
+/// Classifies a 16..=31 byte slice with two overlapping 16-byte loads, returning
+/// 1 bit per input byte (bit i = byte i) with all bits at or above `len` clear.
 ///
 /// # Safety
 /// The CPU must support AVX2, and `haystack` must contain 16 to 31 bytes.
@@ -212,42 +171,34 @@ unsafe fn mask32_overlap<const REVERT: bool>(
     upper: __m128i,
     haystack: &[u8],
 ) -> u32 {
-    // SAFETY: the caller establishes AVX2 support and 16 <= len < 32.
-    // Both unaligned loads read exactly sixteen initialized bytes, covering
-    // haystack[0..16] and haystack[len - 16..len] without crossing either bound.
+    // SAFETY: AVX2 is enabled and `16 <= len < 32`, so both 16-byte unaligned
+    // loads stay inside `haystack` and fill all 32 vector lanes.
     unsafe {
         let last = haystack.len() - 16;
+        // Pack [prefix (0..16) | suffix (last..len)] into one 32-byte vector.
         let prefix = _mm_loadu_si128(haystack.as_ptr().cast());
         let suffix = _mm_loadu_si128(haystack.as_ptr().add(last).cast());
-        // The cast places prefix in the lower 128 bits. Inserting suffix into
-        // lane 1 supplies the upper 128 bits, initializing all 32 byte lanes.
-        // For 31 bytes, their input positions are [0, ..., 15 | 15, ..., 30].
         let bytes = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(prefix), suffix);
         let mask = mask32::<REVERT>(lower, upper, bytes);
-        // Bits 0..15 already refer to the prefix's original positions. Move
-        // the upper sixteen flags to the suffix's starting position, len - 16.
-        // Duplicate bytes have identical flags, so OR merges their results;
-        // the highest possible result bit is last + 15 == len - 1. Thus
-        // bits beyond the input remain clear for either predicate.
+        // Move suffix flags from bits 16..31 to input positions `last..len`.
+        // Example for len = 31 (last = 15):
+        //   mask:        [b30 .. b15 | b15 .. b0]  (bits 31..16 | 15..0)
+        //   prefix:      [0   .. 0   | b15 .. b0]  (mask & 0xFFFF)
+        //   >> 16 << 15: [0 b30..b16 | b15 0..0 ]  (align suffix to bit 15)
+        //   OR:          [0 b30..b16 | b15 .. b0]  (duplicate b15 merged, bit 31 stays 0)
         (mask & 0b1111_1111_1111_1111) | ((mask >> 16) << last)
     }
 }
 
-// Bit i selects byte i: members for find, nonmembers when REVERT is true.
+// Classifies 32 bytes with Truffle and returns a 32-bit mask (bit i = byte i).
+// Same PSHUFB trick as `ssse3::mask16`, widened to two 128-bit lanes.
 #[inline(always)]
 unsafe fn mask32<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m256i) -> u32 {
-    // SAFETY: called only from an AVX2 entry point. pshufb zeros a lane
-    // when bit 7 of the index is set; flipping that bit selects the half.
+    // SAFETY: caller verified AVX2 support.
     unsafe {
-        // set1_epi8(0b10000000u8 as i8) repeats the bit pattern 0b10000000 in every byte.
-        // This is the shuffle index's zeroing bit, not a signed comparison.
         let top = _mm256_set1_epi8(0b1000_0000u8 as i8);
-        // Repeating these eight byte values turns the high nibble into
-        // one bit. For 0b11000001, the upper table supplies entry 1 and bit 4 is
-        // tested; the lower-table shuffle is suppressed by the top bit.
-        // Pack [1 << 0, ..., 1 << 7] in x86 little-endian byte order.
-        // Broadcasting the packed u64 gives each 16-byte shuffle lane two
-        // copies of the table; index h returns 1 << (h & 0b00000111).
+        // Two copies of [1<<0, ..., 1<<7] in each 128-bit lane, mapping
+        // high nibble `h` (0..16) to bit mask `1 << (h & 7)`.
         let bits = _mm256_set1_epi64x(u64::from_le_bytes([
             1 << 0,
             1 << 1,
@@ -258,40 +209,27 @@ unsafe fn mask32<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m2
             1 << 6,
             1 << 7,
         ]) as i64);
-        // PSHUFB selects table[byte & 0b00001111] unless index bit 7 is set,
-        // in which case it returns zero. Thus this lookup contributes only
-        // for bytes below 128. On wide vectors, broadcast repeats the full
-        // 16-byte table in each independent 128-bit shuffle lane.
+        // Step 1: PSHUFB returns `0` when index bit 7 is 1, else `table[index & 0x0F]`.
+        // - `lower` handles `b < 128` (zeroes `b >= 128`).
+        // - `upper` flips bit 7 (`bytes ^ 0x80`), handling `b >= 128` (zeroes `b < 128`).
         let lower = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(lower), bytes);
-        // XOR with 0b10000000 toggles only the index's top bit, preserving the
-        // low-nibble table index. This shuffle now contributes only for
-        // bytes at least 128; exactly one of lower/upper can be nonzero.
         let upper = _mm256_shuffle_epi8(
             _mm256_broadcastsi128_si256(upper),
             _mm256_xor_si256(bytes, top),
         );
-        // srli_epi64 shifts 64-bit lanes, not individual bytes. Its low
-        // four output bits still equal this byte's high nibble; higher bits
-        // may come from the next byte. andnot(top, shifted) clears bit 7
-        // to prevent accidental PSHUFB zeroing; PSHUFB ignores bits 4..6.
+        // Step 2: compute `b >> 4` via 64-bit shift and clear bit 7 so neighbor spill
+        // cannot trigger PSHUFB zeroing (PSHUFB ignores bits 6..4).
         let index = _mm256_andnot_si256(top, _mm256_srli_epi64::<4>(bytes));
-        // Shuffle the repeated powers of two by the high nibble. This
-        // produces the membership bit 1 << ((byte >> 4) & 0b00000111) in every lane.
-        // For 0b11000001 the upper table supplies entry 1 and selected is 0b00010000.
         let selected = _mm256_shuffle_epi8(bits, index);
-        // OR combines the mutually exclusive lower/upper lookup results;
-        // AND retains only the single membership bit chosen for this byte.
+        // Step 3: OR the mutually exclusive `lower`/`upper` bytes, then test `selected`'s bit.
         let member = _mm256_and_si256(_mm256_or_si256(lower, upper), selected);
-        // selected contains exactly one nonzero bit in every lane. AND above
-        // therefore leaves either zero or that same bit, including bit 7.
-        // Compare with zero for nonmembers, or with selected for members.
-        // Both paths produce all-one/all-zero bytes without a separate NOT.
+        // Step 4: `member` is either `0` (not in set) or `selected` (in set, incl. bit 7).
         let matches = if REVERT {
-            _mm256_cmpeq_epi8(member, _mm256_setzero_si256())
+            _mm256_cmpeq_epi8(member, _mm256_setzero_si256()) // mismatch: member == 0 -> 0xFF
         } else {
-            _mm256_cmpeq_epi8(member, selected)
+            _mm256_cmpeq_epi8(member, selected) // find: member == selected -> 0xFF
         };
-        // Pack the top bit of each comparison result into its byte-position bit.
+        // Step 5: pack bit 7 of each byte lane into bits 0..31.
         _mm256_movemask_epi8(matches) as u32
     }
 }
