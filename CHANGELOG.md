@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.2
+
+- Fix NEON table lookups and short-input byte ordering on big-endian AArch64.
+- Use the scalar fallback on soft-float AArch64 targets.
+- Clarify SIMD byte ordering, mask extraction, and table construction with diagrams.
+
 ## 0.0.1
 
 Initial release.

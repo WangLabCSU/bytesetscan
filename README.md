@@ -129,7 +129,7 @@ Disable the default features to use bytesetscan in a `no_std` crate:
 
 ```toml
 [dependencies]
-bytesetscan = { version = "0.0.1", default-features = false }
+bytesetscan = { version = "0.0.2", default-features = false }
 ```
 
 Without `std`, SIMD selection uses the features enabled for the compilation
