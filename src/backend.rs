@@ -155,7 +155,7 @@ impl SimdBackend {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Avx512Vbmi => cfg!(target_feature = "avx512vbmi"),
                 #[cfg(target_arch = "aarch64")]
-                Self::Neon => cfg!(target_feature = "neon"),
+                Self::Neon => cfg!(all(not(target_abi = "softfloat"), target_feature = "neon")),
                 #[cfg(target_arch = "wasm32")]
                 Self::WasmSimd128 => cfg!(target_feature = "simd128"),
             }
@@ -181,7 +181,16 @@ impl SimdBackend {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Avx512Vbmi => std::is_x86_feature_detected!("avx512vbmi"),
                 #[cfg(target_arch = "aarch64")]
-                Self::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+                Self::Neon => {
+                    // Soft-float AArch64 targets disallow #[target_feature(enable = "neon")]
+                    // (rust-lang/rust#134375), so NEON kernels are excluded on softfloat ABI.
+                    #[cfg(target_abi = "softfloat")]
+                    {
+                        false
+                    }
+                    #[cfg(not(target_abi = "softfloat"))]
+                    std::arch::is_aarch64_feature_detected!("neon")
+                }
                 #[cfg(target_arch = "wasm32")]
                 Self::WasmSimd128 => {
                     // WebAssembly has no in-module runtime SIMD detection.

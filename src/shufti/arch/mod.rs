@@ -1,6 +1,8 @@
 // Automatic and explicitly configured searches share kernel selection.
 
-#[cfg(target_arch = "aarch64")]
+// Exclude NEON kernels on soft-float AArch64 targets, which disallow
+// #[target_feature(enable = "neon")] (rust-lang/rust#134375).
+#[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
 mod aarch64;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm32;
@@ -28,7 +30,7 @@ pub(super) fn search_fn<const REVERT: bool>(backend: SimdBackend) -> SearchFn {
         SimdBackend::Ssse3 | SimdBackend::Sse4_2 => x86_64::shufti_ssse3::<REVERT>,
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         SimdBackend::Avx512 | SimdBackend::Avx512Vbmi => x86_64::shufti_avx512::<REVERT>,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
         SimdBackend::Neon => aarch64::search::<REVERT>,
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         SimdBackend::WasmSimd128 => wasm32::search::<REVERT>,
@@ -61,7 +63,7 @@ pub(super) fn rsearch_fn<const REVERT: bool>(backend: SimdBackend) -> SearchFn {
         SimdBackend::Ssse3 | SimdBackend::Sse4_2 => x86_64::rshufti_ssse3::<REVERT>,
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         SimdBackend::Avx512 | SimdBackend::Avx512Vbmi => x86_64::rshufti_avx512::<REVERT>,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
         SimdBackend::Neon => aarch64::rsearch::<REVERT>,
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         SimdBackend::WasmSimd128 => wasm32::rsearch::<REVERT>,
