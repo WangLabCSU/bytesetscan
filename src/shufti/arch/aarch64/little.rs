@@ -1,0 +1,495 @@
+// Little-endian AArch64 NEON search.
+//
+// `vld1q_u8` loads memory bytes [b0, b1, ..., b15] in order, and `selected_mask`
+// compresses each byte's 0x00/0xFF match flag into a 4-bit nibble in a u64
+// from LSB to MSB:
+//
+//   bits:  63..60 | 59..56 | ... | 7..4 | 3..0
+//   byte:   b15   |  b14   | ... |  b1  |  b0
+//
+// Forward search therefore counts `trailing_zeros() / 4`, and reverse search
+// counts `(63 - leading_zeros()) / 4`.
+
+use core::arch::aarch64::*;
+
+#[target_feature(enable = "neon")]
+pub(in crate::shufti::arch) fn search<const REVERT: bool>(
+    low: &[u8; 16],
+    high: &[u8; 16],
+    haystack: &[u8],
+) -> Option<usize> {
+    if haystack.len() < 4 {
+        return super::super::search_fallback::<REVERT>(low, high, haystack);
+    }
+    // SAFETY: caller verified NEON support and `haystack.len() >= 4`.
+    // Both table arrays are 16 bytes, and `scan` keeps all loads in bounds.
+    unsafe {
+        let low = vld1q_u8(low.as_ptr());
+        let high = vld1q_u8(high.as_ptr());
+        scan(haystack, |bytes| mask::<REVERT>(low, high, bytes))
+    }
+}
+
+// Forward 16-byte scan:
+// - 4..8 bytes:  two overlapping 4-byte loads (`mask8_overlap`)
+// - 8..16 bytes: two overlapping 8-byte loads (`mask16_overlap`)
+// - >= 16 bytes:
+//
+//   haystack: [  block 1 (16 B)  | ... 16 B aligned loop ... |  block 3 (16 B)  ]
+//             ^ptr               ^ptr+start (16 B aligned)   ^ptr+last (len-16)
+//                  |<-- overlap -->|                         |<-- overlap -->|
+//   (Bytes in an overlap already failed the earlier check, so re-scanning them is harmless.)
+#[inline(always)]
+unsafe fn scan(haystack: &[u8], classify: impl Fn(uint8x16_t) -> u64) -> Option<usize> {
+    // SAFETY: caller verified NEON support and `len >= 4`. Every load below
+    // stays within `haystack` (vld1q_u8 allows unaligned addresses).
+    unsafe {
+        let ptr = haystack.as_ptr();
+        let len = haystack.len();
+        if len < 8 {
+            let mask = mask8_overlap(haystack, classify);
+            return if mask != 0 {
+                Some(first_index(mask))
+            } else {
+                None
+            };
+        }
+        if len < 16 {
+            let mask = mask16_overlap(haystack, classify);
+            return if mask != 0 {
+                Some(first_index(mask))
+            } else {
+                None
+            };
+        }
+        // 1. Check the first 16 bytes (may be unaligned).
+        let mask = classify(vld1q_u8(ptr));
+        if mask != 0 {
+            return Some(first_index(mask));
+        }
+        // 2. Step to the next 16-byte-aligned address (16 bytes ahead if already
+        // aligned). Any bytes re-read from block 1 already failed to match.
+        let mut start = 16 - (ptr as usize & 0b0000_1111);
+        let last = len - 16;
+        while start < last {
+            let mask = classify(vld1q_u8(ptr.add(start)));
+            if mask != 0 {
+                return Some(start + first_index(mask));
+            }
+            start += 16;
+        }
+        // 3. Check the final 16 bytes ending at the slice boundary.
+        let mask = classify(vld1q_u8(ptr.add(last)));
+        if mask != 0 {
+            Some(last + first_index(mask))
+        } else {
+            None
+        }
+    }
+}
+
+// First matching byte index (0..16) in a nonzero 4-bit-per-byte mask.
+#[inline(always)]
+fn first_index(mask: u64) -> usize {
+    // Byte 0 is in bits 3..0, byte 1 in bits 7..4, etc.
+    // Example: only byte 2 matched -> mask = 0x0000_0000_0000_0F00 -> 8 / 4 = 2.
+    mask.trailing_zeros() as usize / 4
+}
+
+#[target_feature(enable = "neon")]
+pub(in crate::shufti::arch) fn rsearch<const REVERT: bool>(
+    low: &[u8; 16],
+    high: &[u8; 16],
+    haystack: &[u8],
+) -> Option<usize> {
+    if haystack.len() < 4 {
+        return super::super::rsearch_fallback::<REVERT>(low, high, haystack);
+    }
+    // SAFETY: caller verified NEON support and `haystack.len() >= 4`.
+    // Both table arrays are 16 bytes, and `rscan` keeps all loads in bounds.
+    unsafe {
+        let low = vld1q_u8(low.as_ptr());
+        let high = vld1q_u8(high.as_ptr());
+        rscan(haystack, |bytes| mask::<REVERT>(low, high, bytes))
+    }
+}
+
+// Reverse 16-byte scan (walks right -> left; short slices use `mask8/16_overlap`):
+//
+//   haystack: [  block 3 (16 B)  | ... 16 B aligned loop ... |  block 1 (16 B)  ]
+//             ^ptr               ^ptr+end (16 B aligned)     ^ptr+last (len-16)
+//                  |<-- overlap -->|                         |<-- overlap -->|
+#[inline(always)]
+unsafe fn rscan(haystack: &[u8], classify: impl Fn(uint8x16_t) -> u64) -> Option<usize> {
+    // SAFETY: caller verified NEON support and `len >= 4`. Every load below
+    // stays within `haystack` (vld1q_u8 allows unaligned addresses).
+    unsafe {
+        let ptr = haystack.as_ptr();
+        let len = haystack.len();
+        if len < 8 {
+            let mask = mask8_overlap(haystack, classify);
+            return if mask != 0 {
+                Some(last_index(mask))
+            } else {
+                None
+            };
+        }
+        if len < 16 {
+            let mask = mask16_overlap(haystack, classify);
+            return if mask != 0 {
+                Some(last_index(mask))
+            } else {
+                None
+            };
+        }
+        // 1. Check the last 16 bytes (may be unaligned).
+        let last = len - 16;
+        let mask = classify(vld1q_u8(ptr.add(last)));
+        if mask != 0 {
+            return Some(last + last_index(mask));
+        }
+        // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
+        // `len >= 16` and remainder <= 15, so `end >= 1` (never underflows).
+        let mut end = len - (ptr.add(len) as usize & 0b0000_1111);
+        while end > 16 {
+            end -= 16;
+            let mask = classify(vld1q_u8(ptr.add(end)));
+            if mask != 0 {
+                return Some(end + last_index(mask));
+            }
+        }
+        // 3. Check the first 16 bytes (covers any remaining prefix `0..end`).
+        let mask = classify(vld1q_u8(ptr));
+        if mask != 0 {
+            Some(last_index(mask))
+        } else {
+            None
+        }
+    }
+}
+
+// Last matching byte index (0..16) in a nonzero 4-bit-per-byte mask.
+#[inline(always)]
+fn last_index(mask: u64) -> usize {
+    // Byte 15 is in bits 63..60. `mask != 0` guarantees `leading_zeros() <= 63`.
+    // Example: only byte 2 matched -> mask = 0x0000_0000_0000_0F00 -> (63 - 52) / 4 = 2.
+    (63 - mask.leading_zeros() as usize) / 4
+}
+
+// Classifies 16 bytes with Shufti and packs each lane's result into 4 bits.
+//
+// How Shufti tests a byte `b` (e.g. `b = 0x42`, low nibble `2`, high nibble `4`):
+//   1. `low[b & 0x0F]`  -> bitmask of groups accepting low nibble `2`.
+//   2. `high[b >> 4]`   -> single-bit group mask assigned to high nibble `4`.
+//   3. `lo & hi != 0`   -> `b` belongs to the byte set.
+#[inline]
+#[target_feature(enable = "neon")]
+fn mask<const REVERT: bool>(low: uint8x16_t, high: uint8x16_t, bytes: uint8x16_t) -> u64 {
+    // `vqtbl1q_u8(t, idx)` looks up 16 bytes at once (values shown as A..P; idx >= 16 -> 0).
+    // Little-endian numbers `t` from low addr to high addr (0 .. 15):
+    //
+    //   addr (low -> high):  mem[0]  mem[1]  ...  mem[14]  mem[15]
+    //   slot number:           0       1     ...    14       15
+    //   value in `t`:          A       B     ...     O        P
+    //
+    //   Given `idx = [1, 15, ..., 0, 14]`:
+    //     mem[0]:  idx = 1  -> slot 1  (mem[1])  -> B
+    //     mem[1]:  idx = 15 -> slot 15 (mem[15]) -> P
+    //     mem[14]: idx = 0  -> slot 0  (mem[0])  -> A
+    //     mem[15]: idx = 14 -> slot 14 (mem[14]) -> O
+    //   Result: [B, P, ..., A, O]
+    let flags = vandq_u8(
+        // Step 1: mask each byte to its low nibble `b & 0x0F` (0..16) and look up `low[lo]`.
+        vqtbl1q_u8(low, vandq_u8(bytes, vdupq_n_u8(0b0000_1111))),
+        // Step 2: shift each u8 lane right by 4 to get high nibble `b >> 4` (0..16) and look up `high[hi]`.
+        // Both index vectors stay in 0..16, so `vqtbl1q_u8` never triggers out-of-range zeroing.
+        vqtbl1q_u8(high, vshrq_n_u8::<4>(bytes)),
+    );
+    // Step 3: convert nonzero/zero flags into 0xFF (selected) or 0x00 (ignored) per lane,
+    // which is the exact format `selected_mask` expects.
+    let zero = vdupq_n_u8(0);
+    let selected = if REVERT {
+        // REVERT = true (mismatch): select bytes NOT in the set (flags == 0).
+        vceqq_u8(flags, zero)
+    } else {
+        // REVERT = false (find): select bytes IN the set (unsigned flags > 0).
+        vcgtq_u8(flags, zero)
+    };
+    // Step 4: compress the 16 0x00/0xFF lanes into a u64 (4 bits per byte).
+    selected_mask(selected)
+}
+
+/// Classifies a 4..=7 byte slice with two overlapping 4-byte loads, returning
+/// 4 bits per input byte (LSB -> MSB) with all bits beyond `haystack.len()` clear.
+///
+/// # Safety
+/// The CPU must support NEON, `haystack.len()` must be in `4..8`, and `classify`
+/// must classify each byte independently and pack flags with `selected_mask`.
+#[inline(always)]
+unsafe fn mask8_overlap(haystack: &[u8], classify: impl Fn(uint8x16_t) -> u64) -> u64 {
+    // SAFETY: `4 <= len < 8`, so both 4-byte unaligned reads stay inside `haystack`.
+    unsafe {
+        let ptr = haystack.as_ptr();
+        let last = haystack.len() - 4;
+        let prefix = ptr.cast::<u32>().read_unaligned();
+        let suffix = ptr.add(last).cast::<u32>().read_unaligned();
+        // Pack [prefix (0..4) | suffix (last..len) | 8 zero bytes] into one vector.
+        let halves = vset_lane_u32::<1>(suffix, vdup_n_u32(prefix));
+        let bytes = vcombine_u8(vreinterpret_u8_u32(halves), vdup_n_u8(0));
+        let mask = classify(bytes);
+        // Relocate suffix flags from vector lanes 4..8 to input indices `last..len`
+        // and drop flags from the 8 zero-filled lanes.
+        // Example for len = 6 (last = 2, shift = 2 * 4 = 8 bits), shown in u64 bits (MSB -> LSB):
+        //   mask:   [zeros...][b5 b4 b3 b2][b3 b2 b1 b0]  (bits 63..32 | 31..16 | 15..0)
+        //   prefix: [0.......][0  0  0  0 ][b3 b2 b1 b0]  (keep bits 15..0)
+        //   suffix: [0.......][0  0  0  0 ][b5 b4 b3 b2]  (>> 16, keep bits 15..0)
+        //   << 8:   [0.......][0  0  b5 b4][b3 b2 0  0 ]  (align suffix to index 2)
+        //   OR:     [0.......][0  0  b5 b4][b3 b2 b1 b0]  (overlap merged, tail stays 0)
+        let prefix = mask & 0b1111_1111_1111_1111;
+        let suffix = (mask >> 16) & 0b1111_1111_1111_1111;
+        prefix | (suffix << (last * 4))
+    }
+}
+
+/// Classifies an 8..=15 byte slice with two overlapping 8-byte loads, returning
+/// 4 bits per input byte (LSB -> MSB) with all bits beyond `haystack.len()` clear.
+///
+/// # Safety
+/// The CPU must support NEON, `haystack.len()` must be in `8..16`, and `classify`
+/// must classify each byte independently and pack flags with `selected_mask`.
+#[inline(always)]
+unsafe fn mask16_overlap(haystack: &[u8], classify: impl Fn(uint8x16_t) -> u64) -> u64 {
+    // SAFETY: `8 <= len < 16`, so both 8-byte unaligned loads stay inside `haystack`.
+    unsafe {
+        let ptr = haystack.as_ptr();
+        let last = haystack.len() - 8;
+        // Pack [prefix (0..8) | suffix (last..len)] into one 16-byte vector.
+        let prefix = vld1_u8(ptr);
+        let suffix = vld1_u8(ptr.add(last));
+        let bytes = vcombine_u8(prefix, suffix);
+        let mask = classify(bytes);
+        // Relocate suffix flags from vector lanes 8..16 to input indices `last..len`.
+        // Example for len = 15 (last = 7, shift = 28 bits), shown in u64 bits (MSB -> LSB):
+        //   mask:   [b14 .. b7][b7 .. b0]  (bits 63..32 | 31..0)
+        //   prefix: [0   .. 0 ][b7 .. b0]  (keep low 32 bits)
+        //   >> 32:  [0   .. 0 ][b14.. b7]  (bring suffix down to bit 0)
+        //   << 28:  [0 b14..b8][b7 0..0 ]  (align suffix to index 7)
+        //   OR:     [0 b14..b8][b7 .. b0]  (duplicate b7 merged, bits 63..60 stay 0)
+        (mask & 0b1111_1111_1111_1111_1111_1111_1111_1111) | ((mask >> 32) << (last * 4))
+    }
+}
+
+// Compresses sixteen 0x00/0xFF lane flags into a u64 (4 bits per byte, LSB -> MSB).
+#[inline]
+#[target_feature(enable = "neon")]
+fn selected_mask(selected: uint8x16_t) -> u64 {
+    // View each adjacent memory pair [b0, b1] (low addr -> high addr) as a
+    // little-endian u16 `(b1 << 8) | b0`, shift right by 4, and keep the low byte:
+    //   [0xFF, 0x00] -> u16 0x00FF -> (>> 4) = 0x000F -> low byte 0x0F (b0 in low nibble)
+    //   [0x00, 0xFF] -> u16 0xFF00 -> (>> 4) = 0x0FF0 -> low byte 0xF0 (b1 in high nibble)
+    // Reading the 8 resulting bytes as a little-endian u64 places byte i at bits 4*i..4*i+4.
+    let packed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(selected));
+    vget_lane_u64::<0>(vreinterpret_u64_u8(packed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mask16_overlap, mask8_overlap, rscan, scan, selected_mask, vld1q_u8};
+    use crate::SimdBackend;
+
+    #[test]
+    fn selected_mask_uses_native_byte_order() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        for position in 0..16 {
+            let mut flags = [0u8; 16];
+            flags[position] = 0b11111111;
+            // SAFETY: NEON is available and all sixteen flags are initialized.
+            let mask = unsafe { selected_mask(vld1q_u8(flags.as_ptr())) };
+            let expected = 0b1111u64 << (position * 4);
+            assert_eq!(mask, expected, "byte {position}");
+        }
+    }
+
+    #[test]
+    fn scan_returns_the_first_selected_byte() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        let mut flags = [0u8; 16];
+        flags[2] = 0b11111111;
+        flags[11] = 0b11111111;
+        // SAFETY: NEON is available and the input fills one vector.
+        let actual = unsafe { scan(&flags, |bytes| selected_mask(bytes)) };
+        assert_eq!(actual, Some(2));
+    }
+
+    #[test]
+    fn scan_returns_the_first_selected_byte_in_a_later_block() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        let mut flags = [0u8; 64];
+        flags[35] = 0b11111111;
+        flags[55] = 0b11111111;
+        // SAFETY: NEON is available and scan bounds all vector loads.
+        let actual = unsafe { scan(&flags, |bytes| selected_mask(bytes)) };
+        assert_eq!(actual, Some(35));
+    }
+
+    #[test]
+    fn rscan_returns_the_last_selected_byte() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        let mut flags = [0u8; 16];
+        flags[2] = 0b11111111;
+        flags[11] = 0b11111111;
+        // SAFETY: NEON is available and the input fills one vector.
+        let actual = unsafe { rscan(&flags, |bytes| selected_mask(bytes)) };
+        assert_eq!(actual, Some(11));
+    }
+
+    #[test]
+    fn rscan_returns_the_last_selected_byte_in_an_earlier_block() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        let mut flags = [0u8; 64];
+        flags[5] = 0b11111111;
+        flags[25] = 0b11111111;
+        // SAFETY: NEON is available and rscan bounds all vector loads.
+        let actual = unsafe { rscan(&flags, |bytes| selected_mask(bytes)) };
+        assert_eq!(actual, Some(25));
+    }
+
+    #[test]
+    fn scan_preserves_short_input_positions() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        for len in 4..16 {
+            for position in 0..len {
+                let mut flags = [0u8; 16];
+                flags[position] = 0b11111111;
+                // SAFETY: NEON is available and the slice has at least four bytes.
+                let actual = unsafe { scan(&flags[..len], |bytes| selected_mask(bytes)) };
+                assert_eq!(actual, Some(position), "len={len}, byte={position}");
+            }
+        }
+    }
+
+    #[test]
+    fn rscan_preserves_short_input_positions() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        for len in 4..16 {
+            for position in 0..len {
+                let mut flags = [0u8; 16];
+                flags[position] = 0b11111111;
+                // SAFETY: NEON is available and the slice has at least four bytes.
+                let actual = unsafe { rscan(&flags[..len], |bytes| selected_mask(bytes)) };
+                assert_eq!(actual, Some(position), "len={len}, byte={position}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_returns_the_first_selected_byte_in_overlapping_input() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        let mut flags = [0u8; 15];
+        flags[3] = 0b11111111;
+        flags[12] = 0b11111111;
+        // SAFETY: NEON is available and the input has at least eight bytes.
+        let actual = unsafe { scan(&flags, |bytes| selected_mask(bytes)) };
+        assert_eq!(actual, Some(3));
+    }
+
+    #[test]
+    fn rscan_returns_the_last_selected_byte_in_overlapping_input() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        let mut flags = [0u8; 15];
+        flags[3] = 0b11111111;
+        flags[12] = 0b11111111;
+        // SAFETY: NEON is available and the input has at least eight bytes.
+        let actual = unsafe { rscan(&flags, |bytes| selected_mask(bytes)) };
+        assert_eq!(actual, Some(12));
+    }
+
+    #[test]
+    fn mask8_overlap_preserves_each_selected_bytes_position() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        for len in 4..8 {
+            for position in 0..len {
+                let mut flags = [0u8; 7];
+                flags[position] = 0b11111111;
+                // SAFETY: NEON is available; each slice has 4..7 bytes and
+                // selected_mask packs these whole-byte flags independently.
+                let mask = unsafe { mask8_overlap(&flags[..len], |bytes| selected_mask(bytes)) };
+                let expected = 0b1111u64 << (position * 4);
+                assert_eq!(mask, expected, "len={len}, byte={position}");
+            }
+        }
+    }
+
+    #[test]
+    fn mask8_overlap_excludes_matching_zero_filled_lanes() {
+        use super::{vceqq_u8, vdupq_n_u8};
+
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        // Input bytes never match zero; the unused vector lanes always do.
+        let haystack = [1u8; 7];
+        for len in 4..8 {
+            // SAFETY: NEON is available, the slice has 4..7 bytes, and
+            // classify packs one independent group of flags per zero byte.
+            let mask = unsafe {
+                mask8_overlap(&haystack[..len], |bytes| {
+                    selected_mask(vceqq_u8(bytes, vdupq_n_u8(0)))
+                })
+            };
+            assert_eq!(mask, 0);
+        }
+    }
+
+    #[test]
+    fn mask16_overlap_preserves_each_selected_bytes_position() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        for len in 8..16 {
+            for position in 0..len {
+                let mut flags = [0u8; 15];
+                flags[position] = 0b11111111;
+                // SAFETY: NEON is available; the slice has 8..15 bytes and
+                // selected_mask packs these whole-byte flags independently.
+                let mask = unsafe { mask16_overlap(&flags[..len], |bytes| selected_mask(bytes)) };
+                let expected = 0b1111u64 << (position * 4);
+                assert_eq!(mask, expected, "len={len}, byte={position}");
+            }
+        }
+    }
+
+    #[test]
+    fn mask16_overlap_clears_bits_past_the_input() {
+        if !SimdBackend::Neon.is_available() {
+            return;
+        }
+        // All fifteen bytes are selected; the unused sixteenth group stays clear.
+        let flags = [0b11111111; 15];
+        // SAFETY: NEON is available, the input has fifteen bytes, and
+        // selected_mask packs these whole-byte flags independently.
+        let mask = unsafe { mask16_overlap(&flags, |bytes| selected_mask(bytes)) };
+        let expected = u64::MAX >> 4;
+        assert_eq!(mask, expected);
+    }
+}
