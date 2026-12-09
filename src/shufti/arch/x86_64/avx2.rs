@@ -115,7 +115,7 @@ unsafe fn search<const REVERT: bool>(
     }
 }
 
-// Reverse entry point. Requires avx2 any slice length.
+// Reverse entry point. Requires AVX2, valid table arrays, and any slice length.
 #[target_feature(enable = "avx2")]
 pub(in super::super) fn rshufti_avx2<const REVERT: bool>(
     low: &[u8; 16],
@@ -173,6 +173,8 @@ unsafe fn rsearch<const REVERT: bool>(
             // The short path or scan bounds guarantee all sixteen are readable.
             let mask = mask16_avx2::<REVERT>(low, high, _mm_loadu_si128(ptr.add(last).cast()));
             if mask != 0 {
+                // Zero-extending u16 to u32 adds 16 leading zeros, so 31 - leading_zeros
+                // locates the highest set bit in 0..16 without a 16-bit operand-size prefix.
                 return Some(last + (31 - (mask as u32).leading_zeros()) as usize);
             }
             // Load sixteen consecutive bytes without assuming 16-byte alignment.

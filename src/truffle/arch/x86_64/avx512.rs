@@ -158,8 +158,9 @@ unsafe fn rsearch512<const REVERT: bool>(
             };
         }
 
-        // rtruffleExec checks a full unaligned suffix before rounding the end
-        // down. Unlike rshuftiExec, it does not peel a masked partial suffix.
+        // Check a full unaligned suffix before rounding `end` down to a 64-byte
+        // boundary; unlike Shufti's AVX-512 reverse scan, this does not peel a
+        // masked partial suffix.
         let last = len - 64;
         // Load all 64 bytes at this address without an alignment requirement.
         // The full-vector path keeps the entire read inside haystack.

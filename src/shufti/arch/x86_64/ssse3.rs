@@ -90,7 +90,7 @@ unsafe fn search128<const REVERT: bool>(
     }
 }
 
-// Reverse entry point. Requires ssse3 any slice length.
+// Reverse entry point. Requires SSSE3, valid table arrays, and any slice length.
 #[target_feature(enable = "ssse3")]
 pub(in super::super) fn rshufti_ssse3<const REVERT: bool>(
     low: &[u8; 16],
@@ -144,6 +144,8 @@ unsafe fn rsearch128<const REVERT: bool>(
         // The short path or scan bounds guarantee all sixteen are readable.
         let mask = mask16::<REVERT>(low, high, _mm_loadu_si128(ptr.add(last).cast()));
         if mask != 0 {
+            // Zero-extending u16 to u32 adds 16 leading zeros, so 31 - leading_zeros
+            // locates the highest set bit in 0..16 without a 16-bit operand-size prefix.
             return Some(last + (31 - (mask as u32).leading_zeros()) as usize);
         }
         // An already aligned end may cause the initial suffix block to be

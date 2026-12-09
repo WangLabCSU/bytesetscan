@@ -18,9 +18,11 @@ pub(super) use self::{
 // scan direction. Mask functions are called directly and inlined.
 //
 // Callers must establish the instruction set required by each classifier.
-// Mask bit i corresponds to loaded byte i. The classifier selects members
-// when REVERT is false and nonmembers when it is true, so scans use the mask
-// directly. Forward selects the lowest set bit; reverse the highest.
+// x86 and x86-64 are little-endian, so loaded byte i occupies lane i and
+// corresponds to mask bit i (and multi-byte shifts shift toward lower lanes).
+// The classifier selects members when REVERT is false and nonmembers when it
+// is true, so scans use the mask directly. Forward selects the lowest set bit;
+// reverse the highest.
 // Intrinsics prefixed _mm / _mm256 / _mm512 operate on 16 / 32 / 64 bytes.
 // Byte shuffle instructions still use separate 16-byte tables in
 // each 128-bit lane, even when the overall register is wider.

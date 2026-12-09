@@ -100,7 +100,7 @@ unsafe fn search<const REVERT: bool>(
     }
 }
 
-// Reverse entry point. Requires avx2 any slice length.
+// Reverse entry point. Requires AVX2, valid table arrays, and any slice length.
 #[target_feature(enable = "avx2")]
 pub(in super::super) fn rtruffle_avx2<const REVERT: bool>(
     lower: &[u8; 16],

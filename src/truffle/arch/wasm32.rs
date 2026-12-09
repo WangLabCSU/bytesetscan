@@ -1,5 +1,9 @@
 // Byte-table lookup reference:
 // https://doc.rust-lang.org/core/arch/wasm32/fn.u8x16_swizzle.html
+//
+// WebAssembly linear memory and SIMD128 lanes are always little-endian:
+// `v128_load` maps memory byte i to lane i, and `i8x16_bitmask` maps lane i
+// to bit i of the returned u16 mask.
 
 use core::arch::wasm32::*;
 
