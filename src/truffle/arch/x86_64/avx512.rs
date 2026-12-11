@@ -175,10 +175,11 @@ unsafe fn rsearch512<const REVERT: bool>(
         if mask != 0 {
             return Some(last + (63 - mask.leading_zeros()) as usize);
         }
-        // 2. Round `ptr + len` down to a 64-byte boundary and walk backwards.
-        // `len > 64` and remainder <= 63, so `end >= 2` (never underflows).
+        // 2. Step back to the preceding 64-byte-aligned boundary (skipping the full
+        // block already checked in step 1 when `ptr + len` is aligned).
+        // `len > 64` and remainder <= 63, so `end >= 1` (never underflows).
         // 2x unrolled loop merges both 64-bit masks (`kortestq`) to halve branch checks on misses.
-        let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        let mut end = (len - 1) - (ptr.add(len - 1) as usize & (VECTOR_SIZE - 1));
         while end > UNROLL_SIZE {
             end -= UNROLL_SIZE;
             let m1 = mask64::<REVERT>(

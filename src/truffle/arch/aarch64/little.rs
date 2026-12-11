@@ -242,9 +242,10 @@ unsafe fn rscan(haystack: &[u8], lane_mask: impl Fn(uint8x16_t) -> uint8x16_t) -
         if last == 0 {
             return None;
         }
-        // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
-        // `len > 16` and remainder <= 15, so `end >= 2` (never underflows).
-        let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        // 2. Step back to the preceding 16-byte-aligned boundary (skipping the full
+        // block already checked in step 1 when `ptr + len` is aligned).
+        // `len > 16` and remainder <= 15, so `end >= 1` (never underflows).
+        let mut end = (len - 1) - (ptr.add(len - 1) as usize & (VECTOR_SIZE - 1));
         // 4x unrolled aligned loop: merge 4 lane masks with `vorrq_u8` and run one `bitmask` per 64 B.
         while end > UNROLL_SIZE {
             end -= UNROLL_SIZE;

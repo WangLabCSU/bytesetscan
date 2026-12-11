@@ -261,9 +261,10 @@ unsafe fn rsearch<const REVERT: bool>(
         if last == 0 {
             return None;
         }
-        // 2. Round `ptr + len` down to a 32-byte boundary and walk backwards.
-        // `len > 32` and remainder <= 31, so `end >= 2` (never underflows).
-        let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        // 2. Step back to the preceding 32-byte-aligned boundary (skipping the full
+        // block already checked in step 1 when `ptr + len` is aligned).
+        // `len > 32` and remainder <= 31, so `end >= 1` (never underflows).
+        let mut end = (len - 1) - (ptr.add(len - 1) as usize & (VECTOR_SIZE - 1));
         // 4x unrolled aligned loop: merge 4 lane masks and test once with `vptest`.
         while end > UNROLL_SIZE {
             end -= UNROLL_SIZE;
