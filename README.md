@@ -74,6 +74,7 @@ assert!(whitespace.mismatcher(b"a b\tc").eq([0, 2, 4]));
 | `rmismatch(haystack)`  | Index of the last byte not in the needle, or `None` if all bytes match.  |
 | `finder(haystack)`     | Iterates over the indices of bytes in the needle.                        |
 | `mismatcher(haystack)` | Iterates over the indices of bytes outside the needle.                   |
+| `needle()`             | Iterates over the matching byte set in ascending byte order.             |
 
 `rfind` and `rmismatch` search from the end of the slice and return positions
 within the original input. All four operations return `None` for empty input.

@@ -20,8 +20,8 @@
 //!
 //! Both types provide `find` and `rfind` for bytes in the needle, and `mismatch`
 //! and `rmismatch` for bytes outside it. Their `finder` and `mismatcher`
-//! iterators support traversal in either direction. [`Shufti::needle`] returns
-//! the matching byte set in ascending order.
+//! iterators support traversal in either direction, and `needle` returns the
+//! matching byte set in ascending order.
 //!
 //! # How Shufti works
 //!
