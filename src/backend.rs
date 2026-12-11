@@ -140,27 +140,40 @@ impl SimdBackend {
             // the current processor lacks support.
             match self {
                 Self::Fallback => true,
-                // Rust normally implies prerequisite x86 features (e.g. sse4.2 -> ssse3,
-                // avx512vbmi -> avx512bw -> avx512f), except independent features like
-                // popcnt. Builds can still disable individual features via
-                // `-C target-feature=...,-<feature>`, so also check the features required
-                // by each dispatched kernel (Sse4_2 -> ssse3; Avx512 -> avx512f + avx512bw;
-                // Avx512Vbmi -> avx512f + avx512bw + avx512vbmi).
+                // Rust normally implies prerequisite x86 features (e.g. ssse3 -> sse2,
+                // sse4.2 -> ssse3, avx2 -> avx -> ssse3, avx512vbmi -> avx512bw ->
+                // avx512f), except independent features like popcnt. Builds can still
+                // disable individual features via `-C target-feature=...,-<feature>`,
+                // so also check the prerequisite features required by each dispatched
+                // kernel (Ssse3 -> sse2; Sse4_2 -> sse2 + ssse3; Avx2 -> sse2 + ssse3
+                // + avx; Avx512 -> sse2 + avx512f + avx512bw; Avx512Vbmi -> sse2 +
+                // avx512f + avx512bw + avx512vbmi).
                 // https://doc.rust-lang.org/reference/attributes/codegen.html#attributes.codegen.target_feature.x86
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                Self::Ssse3 => cfg!(target_feature = "ssse3"),
+                Self::Ssse3 => cfg!(all(target_feature = "sse2", target_feature = "ssse3")),
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Sse4_2 => cfg!(all(
+                    target_feature = "sse2",
                     target_feature = "ssse3",
                     target_feature = "sse4.2",
                     target_feature = "popcnt"
                 )),
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                Self::Avx2 => cfg!(target_feature = "avx2"),
+                Self::Avx2 => cfg!(all(
+                    target_feature = "sse2",
+                    target_feature = "ssse3",
+                    target_feature = "avx",
+                    target_feature = "avx2"
+                )),
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                Self::Avx512 => cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")),
+                Self::Avx512 => cfg!(all(
+                    target_feature = "sse2",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw"
+                )),
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Avx512Vbmi => cfg!(all(
+                    target_feature = "sse2",
                     target_feature = "avx512f",
                     target_feature = "avx512bw",
                     target_feature = "avx512vbmi"
@@ -176,31 +189,42 @@ impl SimdBackend {
         {
             // std checks CPU and OS support and caches detected capabilities.
             // std_detect reads each x86 CPUID bit independently without enforcing
-            // ISA supersets, so also check the prerequisite features required by each
-            // dispatched kernel (Sse4_2 -> ssse3; Avx512 -> avx512f + avx512bw;
-            // Avx512Vbmi -> avx512f + avx512bw + avx512vbmi) in case a VM masks
-            // individual CPUID bits.
+            // ISA supersets (aside from OS-state gates like avx/avx512), so also
+            // check the prerequisite features required by each dispatched kernel
+            // (Ssse3 -> sse2; Sse4_2 -> sse2 + ssse3; Avx2 -> sse2 + ssse3 + avx;
+            // Avx512 -> sse2 + avx512f + avx512bw; Avx512Vbmi -> sse2 + avx512f +
+            // avx512bw + avx512vbmi) in case a VM masks individual CPUID bits.
             // https://doc.rust-lang.org/src/std_detect/detect/os/x86.rs.html
             match self {
                 Self::Fallback => true,
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                Self::Ssse3 => std::is_x86_feature_detected!("ssse3"),
+                Self::Ssse3 => {
+                    std::is_x86_feature_detected!("sse2") && std::is_x86_feature_detected!("ssse3")
+                }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Sse4_2 => {
-                    std::is_x86_feature_detected!("ssse3")
+                    std::is_x86_feature_detected!("sse2")
+                        && std::is_x86_feature_detected!("ssse3")
                         && std::is_x86_feature_detected!("sse4.2")
                         && std::is_x86_feature_detected!("popcnt")
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                Self::Avx2 => std::is_x86_feature_detected!("avx2"),
+                Self::Avx2 => {
+                    std::is_x86_feature_detected!("sse2")
+                        && std::is_x86_feature_detected!("ssse3")
+                        && std::is_x86_feature_detected!("avx")
+                        && std::is_x86_feature_detected!("avx2")
+                }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Avx512 => {
-                    std::is_x86_feature_detected!("avx512f")
+                    std::is_x86_feature_detected!("sse2")
+                        && std::is_x86_feature_detected!("avx512f")
                         && std::is_x86_feature_detected!("avx512bw")
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Avx512Vbmi => {
-                    std::is_x86_feature_detected!("avx512f")
+                    std::is_x86_feature_detected!("sse2")
+                        && std::is_x86_feature_detected!("avx512f")
                         && std::is_x86_feature_detected!("avx512bw")
                         && std::is_x86_feature_detected!("avx512vbmi")
                 }
