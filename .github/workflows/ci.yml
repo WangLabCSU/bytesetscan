@@ -33,3 +33,23 @@ jobs:
         run: cargo +${{ matrix.toolchain }} test --locked
       - name: Test without the standard library
         run: cargo +${{ matrix.toolchain }} test --locked --no-default-features
+
+  miri-aarch64-be:
+    name: Miri / aarch64_be NEON
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      # Guard big-endian AArch64 NEON against upstream stdarch load/store shuffle changes
+      # (see https://github.com/rust-lang/stdarch/pull/2139).
+      # Miri does not yet emulate `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`), so
+      # run the backend selection tests and big-endian load/lane/mask unit tests.
+      - name: Test big-endian AArch64 NEON under Miri
+        env:
+          RUSTFLAGS: -C target-feature=+neon
+        run: >-
+          cargo +nightly miri test --locked --no-default-features --lib
+          --target aarch64_be-unknown-linux-gnu --
+          aarch64::big::tests::
+          backend::tests::

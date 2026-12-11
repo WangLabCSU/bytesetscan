@@ -10,14 +10,18 @@
 // Forward search therefore counts `leading_zeros() / 4`, and reverse search
 // counts `(63 - trailing_zeros()) / 4`.
 //
-// Key big-endian rule in Rust's `core::arch::aarch64`:
-// - `vld1q_u8` loads bytes in memory order: low addr `mem[0]` .. high addr `mem[15]`.
+// Key big-endian behavior in Rust's current `core::arch::aarch64`
+// (see https://github.com/rust-lang/stdarch/pull/2139):
+// - `vld1q_u8` / `vld1_u8` currently omit big-endian lane shuffles and load bytes
+//   in memory order: low addr `mem[0]` .. high addr `mem[15]`.
 // - Lane/index intrinsics count lane 0 from the HIGH-address end (`mem[15]`):
 //   * `vqtbl1q_u8(t, idx)`: subscript 0 reads `mem[15]`, subscript 15 reads `mem[0]`.
 //   * `vset_lane_u32::<0>`: writes the high-address 4 bytes.
 //   * `vcombine_u8(a, b)`:  puts `a` in the high-address 8 bytes, `b` in the low-address 8 bytes.
 // Because of this, `search`/`rsearch` reverse `low` and `high` once so subscript 0
 // holds `x0`, and `mask8_overlap`/`mask16_overlap` reverse their lane/argument positions.
+// If upstream `stdarch` adds big-endian load shuffles to match Clang/ACLE, these
+// compensations must be updated accordingly (guarded by the `aarch64_be` Miri CI job).
 
 use core::arch::aarch64::*;
 
