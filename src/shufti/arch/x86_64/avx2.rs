@@ -394,7 +394,7 @@ unsafe fn mask16_avx2<const REVERT: bool>(low: __m128i, high: __m128i, bytes: __
             _mm256_castsi256_si128(flags),
             _mm256_extracti128_si256::<1>(flags),
         );
-        // Set bit 7 on selected lanes (same `+ 127` trick as `mask32`) and extract 16-bit mask.
+        // Set bit 7 on selected lanes (same `+ 127` trick as `bitmask32`) and extract 16-bit mask.
         let selected = if REVERT {
             _mm_cmpeq_epi8(member, _mm_setzero_si128())
         } else {
