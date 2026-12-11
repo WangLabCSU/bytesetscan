@@ -3,17 +3,17 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-// Forward AVX-512BW entry point. Handles any slice length.
+// Forward AVX-512BW entry point. Handles any slice length (including < 64 via masked loads).
 #[target_feature(enable = "avx512bw")]
 pub(in super::super) fn truffle_avx512<const REVERT: bool>(
     lower: &[u8; 16],
     upper: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    if haystack.len() < 4 {
-        return super::super::search_fallback::<REVERT>(lower, upper, haystack);
+    if haystack.is_empty() {
+        return None;
     }
-    // SAFETY: AVX-512BW is enabled, both table arrays are 16 bytes, and `haystack.len() >= 4`.
+    // SAFETY: AVX-512BW is enabled, both table arrays are 16 bytes, and `haystack` is non-empty.
     unsafe {
         search512::<REVERT>(
             _mm_loadu_si128(lower.as_ptr().cast()),
@@ -23,8 +23,8 @@ pub(in super::super) fn truffle_avx512<const REVERT: bool>(
     }
 }
 
-// Forward 64-byte scan for `len >= 4`:
-// - 4..=64 bytes: single masked load touching only `0..len`
+// Forward 64-byte scan for non-empty slices:
+// - 1..=64 bytes: single masked load touching only `0..len`
 // - len > 64:
 //
 //   haystack: [ masked prefix | ... 64 B aligned loop ... |  final 64 B  ]
@@ -36,15 +36,15 @@ unsafe fn search512<const REVERT: bool>(
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: caller verified AVX-512BW support and `haystack.len() >= 4`.
+    // SAFETY: caller verified AVX-512BW support and `haystack` is non-empty.
     // Masked loads only read memory where `valid` has a 1 bit; full loads stay inside `haystack`.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len <= 64 {
-            // Build a bitmask with bits 0..len set (`4 <= len <= 64`, so `64 - len` is in 0..=60):
-            //   example for len = 4:
-            //     valid:  0b0000...0000_1111   (only loads bytes 0..4; lanes 4..63 become 0)
+            // Build a bitmask with bits 0..len set (`1 <= len <= 64`, so `64 - len` is in 0..64):
+            //   example for len = 3:
+            //     valid:  0b0000...0000_0111   (only loads bytes 0, 1, 2; lanes 3..63 become 0)
             //     mask &= valid                (clears any false hits from those padded zero lanes)
             let valid = u64::MAX >> (64 - len);
             let mut mask =
@@ -95,10 +95,10 @@ pub(in super::super) fn rtruffle_avx512<const REVERT: bool>(
     upper: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    if haystack.len() < 4 {
-        return super::super::rsearch_fallback::<REVERT>(lower, upper, haystack);
+    if haystack.is_empty() {
+        return None;
     }
-    // SAFETY: AVX-512BW is enabled, both table arrays are 16 bytes, and `haystack.len() >= 4`.
+    // SAFETY: AVX-512BW is enabled, both table arrays are 16 bytes, and `haystack` is non-empty.
     unsafe {
         rsearch512::<REVERT>(
             _mm_loadu_si128(lower.as_ptr().cast()),
@@ -108,8 +108,8 @@ pub(in super::super) fn rtruffle_avx512<const REVERT: bool>(
     }
 }
 
-// Reverse 64-byte scan for `len >= 4` (walks right -> left):
-// - 4..64 bytes: single masked load touching only `0..len`
+// Reverse 64-byte scan for non-empty slices (walks right -> left):
+// - 1..64 bytes: single masked load touching only `0..len`
 // - len >= 64:
 //
 //   haystack: [  first 64 B  | ... 64 B aligned loop ... |  last 64 B  ]
@@ -121,13 +121,13 @@ unsafe fn rsearch512<const REVERT: bool>(
     upper: __m128i,
     haystack: &[u8],
 ) -> Option<usize> {
-    // SAFETY: caller verified AVX-512BW support and `haystack.len() >= 4`.
+    // SAFETY: caller verified AVX-512BW support and `haystack` is non-empty.
     // Masked loads only read memory where `valid` has a 1 bit; full loads stay inside `haystack`.
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 64 {
-            // Enable bits 0..len (`4 <= len < 64`, so `64 - len` is in 1..=60) and mask out
+            // Enable bits 0..len (`1 <= len < 64`, so `64 - len` is in 1..64) and mask out
             // padded zero lanes after classification.
             let valid = u64::MAX >> (64 - len);
             let mut mask =
