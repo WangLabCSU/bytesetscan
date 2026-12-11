@@ -33,7 +33,16 @@ impl Truffle {
     /// # Complexity
     ///
     /// Worst-case O(needle.len()) time.
-    pub fn new(needle: &[u8]) -> Self {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytesetscan::truffle::Truffle;
+    ///
+    /// const WHITESPACE: Truffle = Truffle::new(b" \t");
+    /// assert_eq!(WHITESPACE.find(b"hello world"), Some(5));
+    /// ```
+    pub const fn new(needle: &[u8]) -> Self {
         Self {
             table: TruffleTable::new(needle),
         }
@@ -47,7 +56,16 @@ impl Truffle {
     /// # Complexity
     ///
     /// Worst-case O(needle.len()) time.
-    pub fn with_case(ignore_case: bool, needle: &[u8]) -> Self {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytesetscan::truffle::Truffle;
+    ///
+    /// const LETTERS: Truffle = Truffle::with_case(true, b"a");
+    /// assert_eq!(LETTERS.find(b"!A!"), Some(1));
+    /// ```
+    pub const fn with_case(ignore_case: bool, needle: &[u8]) -> Self {
         Self {
             table: TruffleTable::with_case(ignore_case, needle),
         }
@@ -903,5 +921,15 @@ mod tests {
     fn mismatcher_uses_the_matchers_needle() {
         let matcher = Truffle::new(b"Ab");
         assert!(matcher.mismatcher(b"!A?b!").eq([0, 2, 4]));
+    }
+
+    #[test]
+    fn constructors_work_in_const_contexts() {
+        const EXACT: Truffle =
+            Truffle::new(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        const FOLDED: Truffle = Truffle::with_case(true, b"a");
+
+        assert_eq!(EXACT.find(&[0x01, 0x88]), Some(1));
+        assert_eq!(FOLDED.find(b"!A!"), Some(1));
     }
 }

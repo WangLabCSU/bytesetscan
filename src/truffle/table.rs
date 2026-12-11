@@ -10,7 +10,7 @@ impl TruffleTable {
     /// Creates a table for the bytes in `needle`.
     ///
     /// An empty needle matches no bytes. Duplicate bytes are ignored.
-    pub(super) fn new(needle: &[u8]) -> Self {
+    pub(super) const fn new(needle: &[u8]) -> Self {
         Self::build(needle, false)
     }
 
@@ -18,11 +18,11 @@ impl TruffleTable {
     ///
     /// When `ignore_case` is `true`, ASCII letters match either case; other
     /// bytes match exactly. When it is `false`, this behaves like [`Self::new`].
-    pub(super) fn with_case(ignore_case: bool, needle: &[u8]) -> Self {
+    pub(super) const fn with_case(ignore_case: bool, needle: &[u8]) -> Self {
         Self::build(needle, ignore_case)
     }
 
-    fn build(needle: &[u8], ignore_ascii_case: bool) -> Self {
+    const fn build(needle: &[u8], ignore_ascii_case: bool) -> Self {
         // How Truffle maps all 256 byte values into two 16-byte bitmaps (`lower` and `upper`):
         //
         //   byte `b`:  | bit 7 | bits 6..4 | bits 3..0 |

@@ -37,7 +37,16 @@ impl Shufti {
     /// # Complexity
     ///
     /// Worst-case O(needle.len()) time.
-    pub fn new(needle: &[u8]) -> Option<Self> {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytesetscan::shufti::Shufti;
+    ///
+    /// const WHITESPACE: Shufti = Shufti::new(b" \t").unwrap();
+    /// assert_eq!(WHITESPACE.find(b"hello world"), Some(5));
+    /// ```
+    pub const fn new(needle: &[u8]) -> Option<Self> {
         Self::with_case(false, needle)
     }
 
@@ -51,12 +60,20 @@ impl Shufti {
     /// # Complexity
     ///
     /// Worst-case O(needle.len()) time.
-    pub fn with_case(ignore_case: bool, needle: &[u8]) -> Option<Self> {
-        ShuftiTable::with_case(ignore_case, needle).map(Self::with_table)
-    }
-
-    fn with_table(table: ShuftiTable) -> Self {
-        Self { table }
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytesetscan::shufti::Shufti;
+    ///
+    /// const LETTERS: Shufti = Shufti::with_case(true, b"a").unwrap();
+    /// assert_eq!(LETTERS.find(b"!A!"), Some(1));
+    /// ```
+    pub const fn with_case(ignore_case: bool, needle: &[u8]) -> Option<Self> {
+        match ShuftiTable::with_case(ignore_case, needle) {
+            Some(table) => Some(Self { table }),
+            None => None,
+        }
     }
 
     /// Returns the index of the first byte in `haystack` that belongs to the needle.
@@ -857,5 +874,17 @@ mod tests {
     fn mismatcher_uses_the_matchers_needle() {
         let matcher = Shufti::new(b"Ab").unwrap();
         assert!(matcher.mismatcher(b"!A?b!").eq([0, 2, 4]));
+    }
+
+    #[test]
+    fn constructors_work_in_const_contexts() {
+        const EXACT: Shufti = Shufti::new(b"Ab").unwrap();
+        const FOLDED: Shufti = Shufti::with_case(true, b"a").unwrap();
+        const UNREPRESENTABLE: Option<Shufti> =
+            Shufti::new(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+
+        assert_eq!(EXACT.find(b"!b!A!"), Some(1));
+        assert_eq!(FOLDED.find(b"!A!"), Some(1));
+        assert!(UNREPRESENTABLE.is_none());
     }
 }

@@ -14,7 +14,7 @@ impl ShuftiTable {
     /// Returns `None` if the set cannot be represented. Any set of ASCII bytes
     /// fits; see [choosing a matcher](crate#choosing-a-matcher) for non-ASCII sets.
     /// Use [`crate::truffle::Truffle`] to accept arbitrary byte sets.
-    pub(super) fn new(needle: &[u8]) -> Option<Self> {
+    pub(super) const fn new(needle: &[u8]) -> Option<Self> {
         Self::with_case(false, needle)
     }
 
@@ -25,11 +25,11 @@ impl ShuftiTable {
     /// Nonletters and non-ASCII bytes are matched exactly. Empty needles are
     /// accepted and duplicate bytes are ignored.
     /// Returns `None` if the expanded set exceeds the limits in [`Self::new`].
-    pub(super) fn with_case(ignore_case: bool, needle: &[u8]) -> Option<Self> {
+    pub(super) const fn with_case(ignore_case: bool, needle: &[u8]) -> Option<Self> {
         Self::build(needle, ignore_case)
     }
 
-    fn build(needle: &[u8], ignore_ascii_case: bool) -> Option<Self> {
+    const fn build(needle: &[u8], ignore_ascii_case: bool) -> Option<Self> {
         // How Shufti represents a byte set in two 16-byte arrays (`low` and `high`):
         //
         //   byte `b`:  | high nibble `h = b >> 4` (0..16) | low nibble `l = b & 0x0F` (0..16) |
