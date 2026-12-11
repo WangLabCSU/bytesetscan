@@ -179,6 +179,30 @@ impl TruffleEngine {
     pub fn mismatcher<'a, 'h>(&'a self, haystack: &'h [u8]) -> TruffleEngineMismatcher<'a, 'h> {
         TruffleEngineMismatcher::new(self, haystack)
     }
+
+    /// Returns an iterator over the needle in ascending byte order.
+    ///
+    /// This is the matching byte set, not the original constructor input.
+    /// Each byte is yielded once. With ASCII case-insensitive matching, both
+    /// cases of each letter are included.
+    ///
+    /// # Complexity
+    ///
+    /// Creating the iterator takes O(1) time. Full iteration checks
+    /// the 256 possible byte values, so its time is O(1), independent of the
+    /// original needle length.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytesetscan::{truffle::TruffleEngine, SimdBackend};
+    ///
+    /// let letters = TruffleEngine::with_case(true, SimdBackend::Fallback, b"aAa").unwrap();
+    /// assert!(letters.needle().eq(b"Aa".iter().copied()));
+    /// ```
+    pub fn needle(&self) -> impl Iterator<Item = u8> + '_ {
+        self.table.needle()
+    }
 }
 
 #[cfg(test)]
@@ -858,6 +882,14 @@ mod tests {
         for backend in SimdBackend::backends().filter(SimdBackend::is_available) {
             let matcher = TruffleEngine::new(backend, b"Ab").unwrap();
             assert!(matcher.mismatcher(b"!A?b!").eq([0, 2, 4]));
+        }
+    }
+
+    #[test]
+    fn needle_yields_the_engines_matching_bytes() {
+        for backend in SimdBackend::backends().filter(SimdBackend::is_available) {
+            let engine = TruffleEngine::with_case(true, backend, b"bAa").unwrap();
+            assert!(engine.needle().eq(*b"ABab"));
         }
     }
 }
