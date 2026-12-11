@@ -43,11 +43,11 @@
 //! selects its own table entry and membership bit.
 
 mod arch;
-mod automatic;
-mod explicit;
+mod engine;
+mod matcher;
 mod table;
 
-pub use self::automatic::{Truffle, TruffleFinder, TruffleMismatcher};
-pub use self::explicit::{TruffleEngine, TruffleEngineFinder, TruffleEngineMismatcher};
+pub use self::engine::{TruffleEngine, TruffleEngineFinder, TruffleEngineMismatcher};
+pub use self::matcher::{Truffle, TruffleFinder, TruffleMismatcher};
 
 use self::table::TruffleTable;

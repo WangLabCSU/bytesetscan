@@ -106,11 +106,11 @@
 //! test accepts exactly the marked cells. No second verification step is needed.
 
 mod arch;
-mod automatic;
-mod explicit;
+mod engine;
+mod matcher;
 mod table;
 
-pub use self::automatic::{Shufti, ShuftiFinder, ShuftiMismatcher};
-pub use self::explicit::{ShuftiEngine, ShuftiEngineFinder, ShuftiEngineMismatcher};
+pub use self::engine::{ShuftiEngine, ShuftiEngineFinder, ShuftiEngineMismatcher};
+pub use self::matcher::{Shufti, ShuftiFinder, ShuftiMismatcher};
 
 use self::table::ShuftiTable;
