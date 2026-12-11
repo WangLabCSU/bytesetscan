@@ -14,6 +14,13 @@
 
 use core::arch::wasm32::*;
 
+// One SIMD128 vector (16 bytes), unrolled 4x to 64 bytes per iteration (a power-of-two stride
+// compatible with both 64-byte and 128-byte host cache lines).
+// 4x unrolling merges 4 lane masks with `v128_or` and checks them with a single `v128_any_true`,
+// avoiding 4 `i8x16_bitmask` extractions and branches on miss iterations without bloating code size.
+const VECTOR_SIZE: usize = 16;
+const UNROLL_SIZE: usize = 4 * VECTOR_SIZE;
+
 pub(super) fn search<const REVERT: bool>(
     low: &[u8; 16],
     high: &[u8; 16],
@@ -46,17 +53,15 @@ pub(super) fn search<const REVERT: bool>(
                 // Both index vectors stay in 0..16, so `u8x16_swizzle` never zeros out-of-range lanes.
                 u8x16_swizzle(high, u8x16_shr(bytes, 4)),
             );
-            // Step 3: convert nonzero/zero flags into 0xFF (selected) or 0x00 (ignored) per lane,
-            // then extract bit 7 of each lane into a 16-bit mask (bit i = byte i).
+            // Step 3: convert nonzero/zero flags into 0xFF (selected) or 0x00 (ignored) per lane.
             let zero = u8x16_splat(0b00000000);
-            let selected = if REVERT {
+            if REVERT {
                 // REVERT = true (mismatch): select bytes NOT in the set (flags == 0).
                 u8x16_eq(flags, zero)
             } else {
                 // REVERT = false (find): select bytes IN the set (flags != 0).
                 u8x16_ne(flags, zero)
-            };
-            i8x16_bitmask(selected)
+            }
         })
     }
 }
@@ -66,18 +71,18 @@ pub(super) fn search<const REVERT: bool>(
 // - 8..16 bytes: two overlapping 8-byte loads (`mask16_overlap`)
 // - >= 16 bytes:
 //
-//   haystack: [  block 1 (16 B)  | ... 16 B aligned loop ... |  block 3 (16 B)  ]
-//             ^ptr               ^ptr+start (16 B aligned)   ^ptr+last (len-16)
-//                  |<-- overlap -->|                         |<-- overlap -->|
+//   haystack: [  block 1 (16 B)  | ... 64 B / 16 B aligned loop ... |  block 3 (16 B)  ]
+//             ^ptr               ^ptr+start (16 B aligned)          ^ptr+last (len-16)
+//                  |<-- overlap -->|                                |<-- overlap -->|
 #[inline(always)]
-unsafe fn scan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize> {
+unsafe fn scan(haystack: &[u8], lane_mask: impl Fn(v128) -> v128) -> Option<usize> {
     // SAFETY: `simd128` is enabled and `len >= 4`. Every load below stays inside
     // `haystack` (`v128_load` allows unaligned addresses).
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 8 {
-            let mask = mask8_overlap(haystack, classify);
+            let mask = mask8_overlap(haystack, |bytes| i8x16_bitmask(lane_mask(bytes)));
             return if mask != 0 {
                 Some(mask.trailing_zeros() as usize)
             } else {
@@ -85,7 +90,7 @@ unsafe fn scan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize>
             };
         }
         if len < 16 {
-            let mask = mask16_overlap(haystack, classify);
+            let mask = mask16_overlap(haystack, |bytes| i8x16_bitmask(lane_mask(bytes)));
             return if mask != 0 {
                 Some(mask.trailing_zeros() as usize)
             } else {
@@ -93,23 +98,55 @@ unsafe fn scan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize>
             };
         }
         // 1. Check the first 16 bytes (may be unaligned).
-        let mask = classify(v128_load(ptr.cast()));
+        let mask = i8x16_bitmask(lane_mask(v128_load(ptr.cast())));
         if mask != 0 {
             return Some(mask.trailing_zeros() as usize);
         }
         // 2. Step to the next 16-byte-aligned address (16 bytes ahead if already
         // aligned). Any bytes re-read from block 1 already failed to match.
-        let mut start = 16 - (ptr as usize & 0b00001111);
-        let last = len - 16;
+        let mut start = VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1));
+        let last = len - VECTOR_SIZE;
+        // 4x unrolled aligned loop: merge 4 lane masks with `v128_or` and test once with
+        // `v128_any_true` so miss iterations skip `i8x16_bitmask`. Guarding on `len > UNROLL_SIZE`
+        // prevents `usize` underflow and ensures `start + UNROLL_SIZE < len` (all 4 loads in bounds).
+        if len > UNROLL_SIZE {
+            let unrolled_end = len - UNROLL_SIZE;
+            while start < unrolled_end {
+                let v0 = lane_mask(v128_load(ptr.add(start).cast()));
+                let v1 = lane_mask(v128_load(ptr.add(start + VECTOR_SIZE).cast()));
+                let v2 = lane_mask(v128_load(ptr.add(start + VECTOR_SIZE * 2).cast()));
+                let v3 = lane_mask(v128_load(ptr.add(start + VECTOR_SIZE * 3).cast()));
+                let any = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+                if v128_any_true(any) {
+                    // At least one byte matched; unpack bitmasks in order to return the first hit.
+                    let m0 = i8x16_bitmask(v0);
+                    if m0 != 0 {
+                        return Some(start + m0.trailing_zeros() as usize);
+                    }
+                    let m1 = i8x16_bitmask(v1);
+                    if m1 != 0 {
+                        return Some(start + VECTOR_SIZE + m1.trailing_zeros() as usize);
+                    }
+                    let m2 = i8x16_bitmask(v2);
+                    if m2 != 0 {
+                        return Some(start + VECTOR_SIZE * 2 + m2.trailing_zeros() as usize);
+                    }
+                    let m3 = i8x16_bitmask(v3);
+                    return Some(start + VECTOR_SIZE * 3 + m3.trailing_zeros() as usize);
+                }
+                start += UNROLL_SIZE;
+            }
+        }
+        // Clean up the 0..3 remaining aligned blocks that are shorter than `UNROLL_SIZE`.
         while start < last {
-            let mask = classify(v128_load(ptr.add(start).cast()));
+            let mask = i8x16_bitmask(lane_mask(v128_load(ptr.add(start).cast())));
             if mask != 0 {
                 return Some(start + mask.trailing_zeros() as usize);
             }
-            start += 16;
+            start += VECTOR_SIZE;
         }
         // 3. Check the final 16 bytes ending at the slice boundary.
-        let mask = classify(v128_load(ptr.add(last).cast()));
+        let mask = i8x16_bitmask(lane_mask(v128_load(ptr.add(last).cast())));
         if mask != 0 {
             Some(last + mask.trailing_zeros() as usize)
         } else {
@@ -132,36 +169,35 @@ pub(super) fn rsearch<const REVERT: bool>(
         let low = v128_load(low.as_ptr().cast());
         let high = v128_load(high.as_ptr().cast());
         rscan(haystack, |bytes| {
-            // Same Shufti classification as `search`; returns a 16-bit mask (bit i = byte i).
+            // Same Shufti classification as `search`; returns a 0x00/0xFF lane-mask vector.
             let flags = v128_and(
                 u8x16_swizzle(low, v128_and(bytes, u8x16_splat(0b00001111))),
                 u8x16_swizzle(high, u8x16_shr(bytes, 4)),
             );
             let zero = u8x16_splat(0b00000000);
-            let selected = if REVERT {
+            if REVERT {
                 u8x16_eq(flags, zero) // mismatch: select nonmembers (flags == 0)
             } else {
                 u8x16_ne(flags, zero) // find: select members (flags != 0)
-            };
-            i8x16_bitmask(selected)
+            }
         })
     }
 }
 
 // Reverse 16-byte scan (walks right -> left; short slices use `mask8/16_overlap`):
 //
-//   haystack: [  block 3 (16 B)  | ... 16 B aligned loop ... |  block 1 (16 B)  ]
-//             ^ptr               ^ptr+end (16 B aligned)     ^ptr+last (len-16)
-//                  |<-- overlap -->|                         |<-- overlap -->|
+//   haystack: [  block 3 (16 B)  | ... 64 B / 16 B aligned loop ... |  block 1 (16 B)  ]
+//             ^ptr               ^ptr+end (16 B aligned)            ^ptr+last (len-16)
+//                  |<-- overlap -->|                                |<-- overlap -->|
 #[inline(always)]
-unsafe fn rscan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize> {
+unsafe fn rscan(haystack: &[u8], lane_mask: impl Fn(v128) -> v128) -> Option<usize> {
     // SAFETY: `simd128` is enabled and `len >= 4`. Every load below stays inside
     // `haystack` (`v128_load` allows unaligned addresses).
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         if len < 8 {
-            let mask = mask8_overlap(haystack, classify);
+            let mask = mask8_overlap(haystack, |bytes| i8x16_bitmask(lane_mask(bytes)));
             return if mask != 0 {
                 // `mask` is u8: highest set bit = 7 - leading_zeros()
                 // (e.g., bit 2 set -> 0b0000_0100 -> 7 - 5 = 2).
@@ -171,7 +207,7 @@ unsafe fn rscan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize
             };
         }
         if len < 16 {
-            let mask = mask16_overlap(haystack, classify);
+            let mask = mask16_overlap(haystack, |bytes| i8x16_bitmask(lane_mask(bytes)));
             return if mask != 0 {
                 // `mask` is u16: highest set bit = 15 - leading_zeros().
                 Some(15 - mask.leading_zeros() as usize)
@@ -180,23 +216,50 @@ unsafe fn rscan(haystack: &[u8], classify: impl Fn(v128) -> u16) -> Option<usize
             };
         }
         // 1. Check the last 16 bytes (may be unaligned).
-        let last = len - 16;
-        let mask = classify(v128_load(ptr.add(last).cast()));
+        let last = len - VECTOR_SIZE;
+        let mask = i8x16_bitmask(lane_mask(v128_load(ptr.add(last).cast())));
         if mask != 0 {
             return Some(last + 15 - mask.leading_zeros() as usize);
         }
         // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
         // `len >= 16` and remainder <= 15, so `end >= 1` (never underflows).
-        let mut end = len - (ptr.add(len) as usize & 0b00001111);
-        while end > 16 {
-            end -= 16;
-            let mask = classify(v128_load(ptr.add(end).cast()));
+        let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        // 4x unrolled aligned loop: merge 4 lane masks with `v128_or` and check once per 64 bytes.
+        while end > UNROLL_SIZE {
+            end -= UNROLL_SIZE;
+            let v3 = lane_mask(v128_load(ptr.add(end + VECTOR_SIZE * 3).cast()));
+            let v2 = lane_mask(v128_load(ptr.add(end + VECTOR_SIZE * 2).cast()));
+            let v1 = lane_mask(v128_load(ptr.add(end + VECTOR_SIZE).cast()));
+            let v0 = lane_mask(v128_load(ptr.add(end).cast()));
+            let any = v128_or(v128_or(v3, v2), v128_or(v1, v0));
+            if v128_any_true(any) {
+                // At least one byte matched; unpack bitmasks from right to left for the last hit.
+                let m3 = i8x16_bitmask(v3);
+                if m3 != 0 {
+                    return Some(end + VECTOR_SIZE * 3 + 15 - m3.leading_zeros() as usize);
+                }
+                let m2 = i8x16_bitmask(v2);
+                if m2 != 0 {
+                    return Some(end + VECTOR_SIZE * 2 + 15 - m2.leading_zeros() as usize);
+                }
+                let m1 = i8x16_bitmask(v1);
+                if m1 != 0 {
+                    return Some(end + VECTOR_SIZE + 15 - m1.leading_zeros() as usize);
+                }
+                let m0 = i8x16_bitmask(v0);
+                return Some(end + 15 - m0.leading_zeros() as usize);
+            }
+        }
+        // Clean up the 0..3 remaining aligned blocks ahead of the opening 16-byte block.
+        while end > VECTOR_SIZE {
+            end -= VECTOR_SIZE;
+            let mask = i8x16_bitmask(lane_mask(v128_load(ptr.add(end).cast())));
             if mask != 0 {
                 return Some(end + 15 - mask.leading_zeros() as usize);
             }
         }
         // 3. Check the first 16 bytes (covers any remaining prefix `0..end`).
-        let mask = classify(v128_load(ptr.cast()));
+        let mask = i8x16_bitmask(lane_mask(v128_load(ptr.cast())));
         if mask != 0 {
             Some(15 - mask.leading_zeros() as usize)
         } else {
@@ -271,7 +334,7 @@ mod tests {
         flags[3] = 0b11111111;
         flags[12] = 0b11111111;
         // SAFETY: this module requires simd128 and the input has fifteen bytes.
-        let actual = unsafe { scan(&flags, |bytes| i8x16_bitmask(bytes)) };
+        let actual = unsafe { scan(&flags, |bytes| bytes) };
         assert_eq!(actual, Some(3));
     }
 
@@ -281,7 +344,7 @@ mod tests {
         flags[3] = 0b11111111;
         flags[12] = 0b11111111;
         // SAFETY: this module requires simd128 and the input has fifteen bytes.
-        let actual = unsafe { rscan(&flags, |bytes| i8x16_bitmask(bytes)) };
+        let actual = unsafe { rscan(&flags, |bytes| bytes) };
         assert_eq!(actual, Some(12));
     }
 

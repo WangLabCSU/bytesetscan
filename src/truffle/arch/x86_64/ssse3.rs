@@ -3,6 +3,12 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+// One SSSE3 vector (16 bytes), unrolled 4x to one 64-byte cache line per iteration.
+// 4x unrolling amortizes `pmovmskb` and branch overhead to once per 64 bytes while keeping
+// Truffle's tables, 4 lane masks, and temporaries inside x86-64's 16 XMM registers without spilling.
+const VECTOR_SIZE: usize = 16;
+const UNROLL_SIZE: usize = 4 * VECTOR_SIZE;
+
 // Forward SSSE3/SSE4.2 entry point. Handles any slice length.
 #[target_feature(enable = "ssse3")]
 pub(in super::super) fn truffle_ssse3<const REVERT: bool>(
@@ -27,9 +33,9 @@ pub(in super::super) fn truffle_ssse3<const REVERT: bool>(
 // - 4..16 bytes: short overlapping loads (`search_short`)
 // - >= 16 bytes:
 //
-//   haystack: [  block 1 (16 B)  | ... 16 B aligned loop ... |  block 3 (16 B)  ]
-//             ^ptr               ^ptr+start (16 B aligned)   ^ptr+last (len-16)
-//                  |<-- overlap -->|                         |<-- overlap -->|
+//   haystack: [  block 1 (16 B)  | ... 64 B / 16 B aligned loop ... |  block 3 (16 B)  ]
+//             ^ptr               ^ptr+start (16 B aligned)          ^ptr+last (len-16)
+//                  |<-- overlap -->|                                |<-- overlap -->|
 #[inline(always)]
 unsafe fn search128<const REVERT: bool>(
     lower: __m128i,
@@ -51,14 +57,58 @@ unsafe fn search128<const REVERT: bool>(
         }
         // 2. Step to the next 16-byte-aligned address (16 bytes ahead if already
         // aligned). Any bytes re-read from block 1 already failed to match.
-        let mut start = 16 - (ptr as usize & 0b00001111);
-        let last = len - 16;
+        let mut start = VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1));
+        let last = len - VECTOR_SIZE;
+        // 4x unrolled aligned loop: merge 4 lane masks with `por` and extract one `pmovmskb`
+        // per 64 bytes on misses. Guarding on `len > UNROLL_SIZE` prevents `usize` underflow
+        // and ensures `start + UNROLL_SIZE < len` so all 4 aligned loads stay in bounds.
+        if len > UNROLL_SIZE {
+            let unrolled_end = len - UNROLL_SIZE;
+            while start < unrolled_end {
+                let v0 = lane_mask16::<REVERT>(lower, upper, _mm_load_si128(ptr.add(start).cast()));
+                let v1 = lane_mask16::<REVERT>(
+                    lower,
+                    upper,
+                    _mm_load_si128(ptr.add(start + VECTOR_SIZE).cast()),
+                );
+                let v2 = lane_mask16::<REVERT>(
+                    lower,
+                    upper,
+                    _mm_load_si128(ptr.add(start + VECTOR_SIZE * 2).cast()),
+                );
+                let v3 = lane_mask16::<REVERT>(
+                    lower,
+                    upper,
+                    _mm_load_si128(ptr.add(start + VECTOR_SIZE * 3).cast()),
+                );
+                let any = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                if _mm_movemask_epi8(any) != 0 {
+                    // At least one byte matched; unpack masks in order to return the first hit.
+                    let m0 = _mm_movemask_epi8(v0) as u16;
+                    if m0 != 0 {
+                        return Some(start + m0.trailing_zeros() as usize);
+                    }
+                    let m1 = _mm_movemask_epi8(v1) as u16;
+                    if m1 != 0 {
+                        return Some(start + VECTOR_SIZE + m1.trailing_zeros() as usize);
+                    }
+                    let m2 = _mm_movemask_epi8(v2) as u16;
+                    if m2 != 0 {
+                        return Some(start + VECTOR_SIZE * 2 + m2.trailing_zeros() as usize);
+                    }
+                    let m3 = _mm_movemask_epi8(v3) as u16;
+                    return Some(start + VECTOR_SIZE * 3 + m3.trailing_zeros() as usize);
+                }
+                start += UNROLL_SIZE;
+            }
+        }
+        // Clean up the 0..3 remaining aligned blocks that are shorter than `UNROLL_SIZE`.
         while start < last {
             let mask = mask16::<REVERT>(lower, upper, _mm_load_si128(ptr.add(start).cast()));
             if mask != 0 {
                 return Some(start + mask.trailing_zeros() as usize);
             }
-            start += 16;
+            start += VECTOR_SIZE;
         }
         // 3. Check the final 16 bytes ending at the slice boundary.
         let mask = mask16::<REVERT>(lower, upper, _mm_loadu_si128(ptr.add(last).cast()));
@@ -92,9 +142,9 @@ pub(in super::super) fn rtruffle_ssse3<const REVERT: bool>(
 
 // Reverse 16-byte scan (walks right -> left; 4..16 bytes uses `rsearch_short`):
 //
-//   haystack: [  block 3 (16 B)  | ... 16 B aligned loop ... |  block 1 (16 B)  ]
-//             ^ptr               ^ptr+end (16 B aligned)     ^ptr+last (len-16)
-//                  |<-- overlap -->|                         |<-- overlap -->|
+//   haystack: [  block 3 (16 B)  | ... 64 B / 16 B aligned loop ... |  block 1 (16 B)  ]
+//             ^ptr               ^ptr+end (16 B aligned)            ^ptr+last (len-16)
+//                  |<-- overlap -->|                                |<-- overlap -->|
 #[inline(always)]
 unsafe fn rsearch128<const REVERT: bool>(
     lower: __m128i,
@@ -110,7 +160,7 @@ unsafe fn rsearch128<const REVERT: bool>(
             return rsearch_short::<REVERT>(lower, upper, haystack);
         }
         // 1. Check the last 16 bytes (may be unaligned).
-        let last = len - 16;
+        let last = len - VECTOR_SIZE;
         let mask = mask16::<REVERT>(lower, upper, _mm_loadu_si128(ptr.add(last).cast()));
         if mask != 0 {
             // `mask` is u16 zero-extended to u32 (bits 31..16 are 0), so
@@ -120,9 +170,52 @@ unsafe fn rsearch128<const REVERT: bool>(
         }
         // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
         // `len >= 16` and remainder <= 15, so `end >= 1` (never underflows).
-        let mut end = len - (ptr.add(len) as usize & 0b00001111);
-        while end > 16 {
-            end -= 16;
+        let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        // 4x unrolled aligned loop: merge 4 lane masks and extract one `pmovmskb` per 64 bytes.
+        while end > UNROLL_SIZE {
+            end -= UNROLL_SIZE;
+            let v3 = lane_mask16::<REVERT>(
+                lower,
+                upper,
+                _mm_load_si128(ptr.add(end + VECTOR_SIZE * 3).cast()),
+            );
+            let v2 = lane_mask16::<REVERT>(
+                lower,
+                upper,
+                _mm_load_si128(ptr.add(end + VECTOR_SIZE * 2).cast()),
+            );
+            let v1 = lane_mask16::<REVERT>(
+                lower,
+                upper,
+                _mm_load_si128(ptr.add(end + VECTOR_SIZE).cast()),
+            );
+            let v0 = lane_mask16::<REVERT>(lower, upper, _mm_load_si128(ptr.add(end).cast()));
+            let any = _mm_or_si128(_mm_or_si128(v3, v2), _mm_or_si128(v1, v0));
+            if _mm_movemask_epi8(any) != 0 {
+                // At least one byte matched; unpack masks from right to left for the last hit.
+                let m3 = _mm_movemask_epi8(v3) as u16;
+                if m3 != 0 {
+                    return Some(
+                        end + VECTOR_SIZE * 3 + (31 - (m3 as u32).leading_zeros()) as usize,
+                    );
+                }
+                let m2 = _mm_movemask_epi8(v2) as u16;
+                if m2 != 0 {
+                    return Some(
+                        end + VECTOR_SIZE * 2 + (31 - (m2 as u32).leading_zeros()) as usize,
+                    );
+                }
+                let m1 = _mm_movemask_epi8(v1) as u16;
+                if m1 != 0 {
+                    return Some(end + VECTOR_SIZE + (31 - (m1 as u32).leading_zeros()) as usize);
+                }
+                let m0 = _mm_movemask_epi8(v0) as u16;
+                return Some(end + (31 - (m0 as u32).leading_zeros()) as usize);
+            }
+        }
+        // Clean up the 0..3 remaining aligned blocks ahead of the opening 16-byte block.
+        while end > VECTOR_SIZE {
+            end -= VECTOR_SIZE;
             let mask = mask16::<REVERT>(lower, upper, _mm_load_si128(ptr.add(end).cast()));
             if mask != 0 {
                 return Some(end + (31 - (mask as u32).leading_zeros()) as usize);
@@ -259,23 +352,15 @@ unsafe fn mask16_overlap<const REVERT: bool>(
     }
 }
 
-/// Classifies 16 bytes with Truffle and returns a 16-bit mask (bit i = byte i).
-///
-/// Truffle stores a 256-bit membership bitmap across two 16-byte tables:
-/// - `lower[0..16]` covers bytes `0x00..=0x7F` (bit 7 == 0)
-/// - `upper[0..16]` covers bytes `0x80..=0xFF` (bit 7 == 1)
-///
-/// Example for `b = 0xC1` (`0b1100_0001`):
-/// 1. `PSHUFB(lower, 0xC1)` -> `0` (index bit 7 is 1, so PSHUFB zeroes the lane).
-/// 2. `PSHUFB(upper, 0xC1 ^ 0x80 = 0x41)` -> `upper[1]` (bit 7 cleared, low nibble = 1).
-/// 3. `lower | upper` -> `upper[1]` (no branch or blend needed!).
-/// 4. `bits[(0xC1 >> 4) & 0x7F]` -> `bits[12] = 1 << (12 & 7) = 0b0001_0000`.
-/// 5. `(upper[1] & 0b0001_0000) == 0b0001_0000` iff `0xC1` is in the byte set.
-///
-/// # Safety
-/// The CPU must support SSSE3.
+// Classifies 16 bytes with Truffle into a lane-mask vector whose lane i has bit 7 set iff
+// byte i matches. Keeping the flags in vector form lets the 4x unrolled loop OR four vectors
+// and extract one `pmovmskb` per 64 bytes.
 #[inline(always)]
-unsafe fn mask16<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m128i) -> u16 {
+unsafe fn lane_mask16<const REVERT: bool>(
+    lower: __m128i,
+    upper: __m128i,
+    bytes: __m128i,
+) -> __m128i {
     // SAFETY: caller verified SSSE3 support (also holds when inlined into AVX2).
     unsafe {
         let top = _mm_set1_epi8(0b1000_0000u8 as i8);
@@ -310,14 +395,22 @@ unsafe fn mask16<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m1
         let member = _mm_and_si128(_mm_or_si128(lower, upper), selected);
         // Step 4: `member` is either `0` (not in set) or equal to `selected` (in set,
         // including when `selected == 0x80` where signed `cmpgt(member, 0)` would fail).
-        let matches = if REVERT {
+        if REVERT {
             _mm_cmpeq_epi8(member, _mm_setzero_si128()) // mismatch: member == 0 -> 0xFF
         } else {
             _mm_cmpeq_epi8(member, selected) // find: member == selected -> 0xFF
-        };
-        // Step 5: pack bit 7 of each byte lane into bits 0..15.
-        _mm_movemask_epi8(matches) as u16
+        }
     }
+}
+
+/// Classifies 16 bytes with Truffle and returns a 16-bit scalar bitmask (bit i = byte i).
+///
+/// # Safety
+/// The CPU must support SSSE3.
+#[inline(always)]
+unsafe fn mask16<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m128i) -> u16 {
+    // SAFETY: caller verified SSSE3 support (also holds when inlined into AVX2).
+    unsafe { _mm_movemask_epi8(lane_mask16::<REVERT>(lower, upper, bytes)) as u16 }
 }
 
 #[cfg(test)]

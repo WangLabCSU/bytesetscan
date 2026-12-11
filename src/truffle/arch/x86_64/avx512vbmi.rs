@@ -5,6 +5,12 @@ use core::arch::x86_64::*;
 
 use super::avx512::{rtruffle_avx512, truffle_avx512};
 
+// One AVX-512 vector (64 bytes), unrolled 2x to 128 bytes (two 64-byte cache lines) per iteration.
+// 2x unrolling merges two lane masks with `vpord` and extracts one `vpmovb2m` per 128 bytes on
+// misses without raising the unrolled entry threshold to 256 bytes or bloating code size.
+const VECTOR_SIZE: usize = 64;
+const UNROLL_SIZE: usize = 2 * VECTOR_SIZE;
+
 // Forward AVX-512 VBMI entry point. Handles any slice length.
 // Delegates `<= 64` bytes to AVX-512BW so single-block scans skip 128 B table expansion.
 #[target_feature(enable = "avx512bw,avx512vbmi")]
@@ -54,32 +60,38 @@ unsafe fn search512(t0: __m512i, t1: __m512i, haystack: &[u8]) -> Option<usize> 
         // 2. Scan 64-byte-aligned interior blocks up to the last 64-byte boundary.
         // Because `len > 64` and both `start` and `aligned_end` are 64-byte aligned,
         // `aligned_end >= start` and `(aligned_end - start)` is a multiple of 64.
-        let aligned_end = len - (ptr.add(len) as usize & 0b0011_1111);
-        while aligned_end - start >= 128 {
-            let s0 = select64(t0, t1, _mm512_load_si512(ptr.add(start).cast()));
-            let s1 = select64(t0, t1, _mm512_load_si512(ptr.add(start + 64).cast()));
-            if _mm512_movepi8_mask(_mm512_or_si512(s0, s1)) != 0 {
-                let m0 = _mm512_movepi8_mask(s0);
+        // 2x unrolled aligned loop: OR both lane masks so miss iterations run one `vpmovb2m`.
+        let aligned_end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        while aligned_end - start >= UNROLL_SIZE {
+            let v0 = lane_mask64(t0, t1, _mm512_load_si512(ptr.add(start).cast()));
+            let v1 = lane_mask64(
+                t0,
+                t1,
+                _mm512_load_si512(ptr.add(start + VECTOR_SIZE).cast()),
+            );
+            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) != 0 {
+                let m0 = _mm512_movepi8_mask(v0);
                 return Some(if m0 != 0 {
                     start + m0.trailing_zeros() as usize
                 } else {
-                    start + 64 + _mm512_movepi8_mask(s1).trailing_zeros() as usize
+                    start + VECTOR_SIZE + _mm512_movepi8_mask(v1).trailing_zeros() as usize
                 });
             }
-            start += 128;
+            start += UNROLL_SIZE;
         }
+        // Handle the single leftover 64-byte aligned block (if `(aligned_end - start) == VECTOR_SIZE`).
         if start < aligned_end {
             let mask = mask64(t0, t1, _mm512_load_si512(ptr.add(start).cast()));
             if mask != 0 {
                 return Some(start + mask.trailing_zeros() as usize);
             }
-            start += 64;
+            start += VECTOR_SIZE;
         }
         // 3. If any trailing bytes remain (`start < len`), check the final 64 bytes.
         if start == len {
             return None;
         }
-        let last = len - 64;
+        let last = len - VECTOR_SIZE;
         let mask = mask64(t0, t1, _mm512_loadu_si512(ptr.add(last).cast()));
         if mask != 0 {
             Some(last + mask.trailing_zeros() as usize)
@@ -138,22 +150,24 @@ unsafe fn rsearch512(t0: __m512i, t1: __m512i, haystack: &[u8]) -> Option<usize>
         // 2. Walk backwards across 64-byte-aligned interior blocks until `end == first`.
         // Because `len >= 64` and both `first` and `end` are 64-byte aligned,
         // `end >= first` and `(end - first)` is a multiple of 64.
-        let first = (64 - (ptr as usize & 0b0011_1111)) & 0b0011_1111;
-        while end - first >= 128 {
-            end -= 128;
-            let s1 = select64(t0, t1, _mm512_load_si512(ptr.add(end + 64).cast()));
-            let s0 = select64(t0, t1, _mm512_load_si512(ptr.add(end).cast()));
-            if _mm512_movepi8_mask(_mm512_or_si512(s0, s1)) != 0 {
-                let m1 = _mm512_movepi8_mask(s1);
+        // 2x unrolled aligned loop: OR both lane masks so miss iterations run one `vpmovb2m`.
+        let first = (VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1))) & (VECTOR_SIZE - 1);
+        while end - first >= UNROLL_SIZE {
+            end -= UNROLL_SIZE;
+            let v1 = lane_mask64(t0, t1, _mm512_load_si512(ptr.add(end + VECTOR_SIZE).cast()));
+            let v0 = lane_mask64(t0, t1, _mm512_load_si512(ptr.add(end).cast()));
+            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) != 0 {
+                let m1 = _mm512_movepi8_mask(v1);
                 return Some(if m1 != 0 {
-                    end + 64 + (63 - m1.leading_zeros()) as usize
+                    end + VECTOR_SIZE + (63 - m1.leading_zeros()) as usize
                 } else {
-                    end + (63 - _mm512_movepi8_mask(s0).leading_zeros()) as usize
+                    end + (63 - _mm512_movepi8_mask(v0).leading_zeros()) as usize
                 });
             }
         }
+        // Handle the single leftover 64-byte aligned block (if `(end - first) == VECTOR_SIZE`).
         if end > first {
-            end -= 64;
+            end -= VECTOR_SIZE;
             let mask = mask64(t0, t1, _mm512_load_si512(ptr.add(end).cast()));
             if mask != 0 {
                 return Some(end + (63 - mask.leading_zeros()) as usize);
@@ -229,7 +243,7 @@ unsafe fn build_tables<const REVERT: bool>(lower: __m128i, upper: __m128i) -> (_
     }
 }
 
-// Classifies 64 bytes into bit 7 of each output lane using `vpermi2b` + `vpternlogd`:
+// Classifies 64 bytes into a lane-mask vector (bit 7 of each byte lane) via `vpermi2b` + `vpternlogd`:
 //   1. `lut = permutex2var(t0, bytes, t1)` -> bit 7 = match(b & 0x7F), bit 6 = match(b | 0x80)
 //   2. `hi  = add(lut, lut)`               -> shifts bit 6 into bit 7
 //   3. `ternarylogic::<0xAC>(bytes, lut, hi)` -> bitwise MUX `(!bytes & lut) | (bytes & hi)`,
@@ -237,7 +251,7 @@ unsafe fn build_tables<const REVERT: bool>(lower: __m128i, upper: __m128i) -> (_
 // Uses `vpternlogd` instead of a masked shift to avoid LLVM expanding `select(sign, x << 1, x)`
 // into an emulated variable 8-bit shift (`vpsllvw`).
 #[inline(always)]
-unsafe fn select64(t0: __m512i, t1: __m512i, bytes: __m512i) -> __m512i {
+unsafe fn lane_mask64(t0: __m512i, t1: __m512i, bytes: __m512i) -> __m512i {
     // SAFETY: caller verified AVX-512BW and AVX-512 VBMI support.
     unsafe {
         let lut = _mm512_permutex2var_epi8(t0, bytes, t1);
@@ -246,11 +260,11 @@ unsafe fn select64(t0: __m512i, t1: __m512i, bytes: __m512i) -> __m512i {
     }
 }
 
-// Extracts a 64-bit match mask (bit i = byte i) from a 64-byte block.
+// Extracts a 64-bit scalar bitmask (bit i = byte i) from a 64-byte block.
 #[inline(always)]
 unsafe fn mask64(t0: __m512i, t1: __m512i, bytes: __m512i) -> u64 {
     // SAFETY: caller verified AVX-512BW and AVX-512 VBMI support.
-    unsafe { _mm512_movepi8_mask(select64(t0, t1, bytes)) }
+    unsafe { _mm512_movepi8_mask(lane_mask64(t0, t1, bytes)) }
 }
 
 #[cfg(test)]

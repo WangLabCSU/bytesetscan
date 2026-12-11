@@ -3,6 +3,12 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+// One AVX-512 vector (64 bytes), unrolled 2x to 128 bytes (two 64-byte cache lines) per iteration.
+// 2x unrolling pairs two independent 64-byte classifications per branch (`(m0 | m1) != 0` via
+// `kortestq`) while keeping the unrolled entry threshold at 128 bytes instead of 256 bytes.
+const VECTOR_SIZE: usize = 64;
+const UNROLL_SIZE: usize = 2 * VECTOR_SIZE;
+
 // Forward AVX-512BW entry point. Handles any slice length (including < 64 via masked loads).
 #[target_feature(enable = "avx512bw")]
 pub(in super::super) fn shufti_avx512<const REVERT: bool>(
@@ -27,9 +33,9 @@ pub(in super::super) fn shufti_avx512<const REVERT: bool>(
 // - 1..=64 bytes: single masked load touching only `0..len`
 // - len > 64:
 //
-//   haystack: [ masked prefix | ... 64 B aligned loop ... |  final 64 B  ]
-//             ^ptr            ^ptr+start (64 B aligned)   ^ptr+last (len-64)
-//                             |<-- zero overlap -------->|<-- overlap -->|
+//   haystack: [ masked prefix | ... 128 B / 64 B aligned loop ... |  final 64 B  ]
+//             ^ptr            ^ptr+start (64 B aligned)           ^ptr+last (len-64)
+//                             |<-- zero overlap ----------------->|<-- overlap -->|
 #[inline(always)]
 unsafe fn search512<const REVERT: bool>(
     low: __m128i,
@@ -68,19 +74,37 @@ unsafe fn search512<const REVERT: bool>(
             }
         }
         // 2. Scan 64-byte-aligned interior blocks up to the last 64-byte boundary.
-        let aligned_end = len - (ptr.add(len) as usize & 0b00111111);
-        while start < aligned_end {
+        // 2x unrolled loop merges both 64-bit masks (`kortestq`) to halve branch checks on misses.
+        let aligned_end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        while aligned_end - start >= UNROLL_SIZE {
+            let m0 = mask64::<REVERT>(low, high, _mm512_load_si512(ptr.add(start).cast()));
+            let m1 = mask64::<REVERT>(
+                low,
+                high,
+                _mm512_load_si512(ptr.add(start + VECTOR_SIZE).cast()),
+            );
+            if (m0 | m1) != 0 {
+                return Some(if m0 != 0 {
+                    start + m0.trailing_zeros() as usize
+                } else {
+                    start + VECTOR_SIZE + m1.trailing_zeros() as usize
+                });
+            }
+            start += UNROLL_SIZE;
+        }
+        // Handle the single leftover 64-byte aligned block (if `(aligned_end - start) == VECTOR_SIZE`).
+        if start < aligned_end {
             let mask = mask64::<REVERT>(low, high, _mm512_load_si512(ptr.add(start).cast()));
             if mask != 0 {
                 return Some(start + mask.trailing_zeros() as usize);
             }
-            start += 64;
+            start += VECTOR_SIZE;
         }
         // 3. If any trailing bytes remain (`start < len`), check the final 64 bytes.
         if start == len {
             return None;
         }
-        let last = len - 64;
+        let last = len - VECTOR_SIZE;
         let mask = mask64::<REVERT>(low, high, _mm512_loadu_si512(ptr.add(last).cast()));
         if mask != 0 {
             Some(last + mask.trailing_zeros() as usize)
@@ -114,9 +138,9 @@ pub(in super::super) fn rshufti_avx512<const REVERT: bool>(
 // - 1..64 bytes: single masked load touching only `0..len`
 // - len >= 64:
 //
-//   haystack: [  first 64 B  | ... 64 B aligned loop ... | masked suffix ]
-//             ^ptr           ^ptr+first (64 B aligned)   ^ptr+end (64 B aligned)
-//                 |<-- overlap -->|                      |<-- no overlap -->|
+//   haystack: [  first 64 B  | ... 128 B / 64 B aligned loop ... | masked suffix ]
+//             ^ptr           ^ptr+first (64 B aligned)           ^ptr+end (64 B aligned)
+//                 |<-- overlap -->|                              |<-- no overlap -->|
 #[inline(always)]
 unsafe fn rsearch512<const REVERT: bool>(
     low: __m128i,
@@ -160,10 +184,27 @@ unsafe fn rsearch512<const REVERT: bool>(
         }
         // 2. Compute `first`, the offset of the first 64-byte boundary at or after `ptr`
         // (e.g., `ptr % 64 == 10` -> `first = 54`; `ptr % 64 == 0` -> `& 63` turns 64 into 0).
-        // Walk backwards across aligned 64-byte blocks until `end == first`.
-        let first = (64 - (ptr as usize & 0b00111111)) & 0b00111111;
-        while end > first {
-            end -= 64;
+        // Walk backwards in 128-byte (2x unrolled) steps, merging both masks to halve branches.
+        let first = (VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1))) & (VECTOR_SIZE - 1);
+        while end - first >= UNROLL_SIZE {
+            end -= UNROLL_SIZE;
+            let m1 = mask64::<REVERT>(
+                low,
+                high,
+                _mm512_load_si512(ptr.add(end + VECTOR_SIZE).cast()),
+            );
+            let m0 = mask64::<REVERT>(low, high, _mm512_load_si512(ptr.add(end).cast()));
+            if (m0 | m1) != 0 {
+                return Some(if m1 != 0 {
+                    end + VECTOR_SIZE + (63 - m1.leading_zeros()) as usize
+                } else {
+                    end + (63 - m0.leading_zeros()) as usize
+                });
+            }
+        }
+        // Handle the single leftover 64-byte aligned block (if `(end - first) == VECTOR_SIZE`).
+        if end > first {
+            end -= VECTOR_SIZE;
             let mask = mask64::<REVERT>(low, high, _mm512_load_si512(ptr.add(end).cast()));
             if mask != 0 {
                 return Some(end + (63 - mask.leading_zeros()) as usize);

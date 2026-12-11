@@ -5,6 +5,13 @@ use core::arch::x86_64::*;
 
 use super::ssse3::{rsearch_short, search_short};
 
+// One AVX2 vector (32 bytes), unrolled 4x to 128 bytes (two 64-byte cache lines) per iteration.
+// 4x unrolling amortizes `vpaddb`/`vpmovmskb` and branches on miss iterations via `vpor` + one
+// `vptest`, while keeping Truffle's 4-5 table/mask constants, 4 lane masks, and temporaries inside
+// x86-64's 16 YMM registers (8x would spill registers to the stack).
+const VECTOR_SIZE: usize = 32;
+const UNROLL_SIZE: usize = 4 * VECTOR_SIZE;
+
 /// Forward AVX2 entry point. Handles any slice length.
 ///
 /// # Safety
@@ -33,9 +40,9 @@ pub(in super::super) fn truffle_avx2<const REVERT: bool>(
 // - 16..32 bytes: two overlapping 16-byte loads (`mask32_overlap`)
 // - >= 32 bytes:
 //
-//   haystack: [  block 1 (32 B)  | ... 32 B aligned loop ... |  block 3 (32 B)  ]
-//             ^ptr               ^ptr+start (32 B aligned)   ^ptr+last (len-32)
-//                  |<-- overlap -->|                         |<-- overlap -->|
+//   haystack: [  block 1 (32 B)  | ... 128 B / 32 B aligned loop ... |  block 3 (32 B)  ]
+//             ^ptr               ^ptr+start (32 B aligned)           ^ptr+last (len-32)
+//                  |<-- overlap -->|                                 |<-- overlap -->|
 #[inline(always)]
 unsafe fn search<const REVERT: bool>(
     lower: __m128i,
@@ -59,24 +66,112 @@ unsafe fn search<const REVERT: bool>(
             };
         }
 
+        let lo_table = _mm256_broadcastsi128_si256(lower);
+        let hi_table = _mm256_broadcastsi128_si256(upper);
+        let top = _mm256_set1_epi8(0b1000_0000u8 as i8);
+        let bits = _mm256_set1_epi64x(u64::from_le_bytes([
+            1 << 0,
+            1 << 1,
+            1 << 2,
+            1 << 3,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 7,
+        ]) as i64);
+
         // 1. Check the first 32 bytes (may be unaligned).
-        let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.cast()));
+        let mask = bitmask32::<REVERT>(lane_mask32::<REVERT>(
+            lo_table,
+            hi_table,
+            top,
+            bits,
+            _mm256_loadu_si256(ptr.cast()),
+        ));
         if mask != 0 {
             return Some(mask.trailing_zeros() as usize);
         }
         // 2. Step to the next 32-byte-aligned address (32 bytes ahead if already
         // aligned). Any bytes re-read from block 1 already failed to match.
-        let mut start = 32 - (ptr as usize & 0b00011111);
-        let last = len - 32;
+        let mut start = VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1));
+        let last = len - VECTOR_SIZE;
+        // 4x unrolled aligned loop: merge 4 lane masks with `vpor` and test once with `vptest`
+        // so miss iterations skip `bitmask32` (`vpaddb` + `vpmovmskb`). Guarding on `len > UNROLL_SIZE`
+        // prevents `usize` underflow and ensures `start + UNROLL_SIZE < len` (all 4 loads stay in bounds).
+        if len > UNROLL_SIZE {
+            let unrolled_end = len - UNROLL_SIZE;
+            while start < unrolled_end {
+                let v0 = lane_mask32::<REVERT>(
+                    lo_table,
+                    hi_table,
+                    top,
+                    bits,
+                    _mm256_load_si256(ptr.add(start).cast()),
+                );
+                let v1 = lane_mask32::<REVERT>(
+                    lo_table,
+                    hi_table,
+                    top,
+                    bits,
+                    _mm256_load_si256(ptr.add(start + VECTOR_SIZE).cast()),
+                );
+                let v2 = lane_mask32::<REVERT>(
+                    lo_table,
+                    hi_table,
+                    top,
+                    bits,
+                    _mm256_load_si256(ptr.add(start + VECTOR_SIZE * 2).cast()),
+                );
+                let v3 = lane_mask32::<REVERT>(
+                    lo_table,
+                    hi_table,
+                    top,
+                    bits,
+                    _mm256_load_si256(ptr.add(start + VECTOR_SIZE * 3).cast()),
+                );
+                let any = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                if _mm256_testz_si256(any, any) == 0 {
+                    // At least one byte matched; unpack masks in order to return the first hit.
+                    let m0 = bitmask32::<REVERT>(v0);
+                    if m0 != 0 {
+                        return Some(start + m0.trailing_zeros() as usize);
+                    }
+                    let m1 = bitmask32::<REVERT>(v1);
+                    if m1 != 0 {
+                        return Some(start + VECTOR_SIZE + m1.trailing_zeros() as usize);
+                    }
+                    let m2 = bitmask32::<REVERT>(v2);
+                    if m2 != 0 {
+                        return Some(start + VECTOR_SIZE * 2 + m2.trailing_zeros() as usize);
+                    }
+                    let m3 = bitmask32::<REVERT>(v3);
+                    return Some(start + VECTOR_SIZE * 3 + m3.trailing_zeros() as usize);
+                }
+                start += UNROLL_SIZE;
+            }
+        }
+        // Clean up the 0..3 remaining aligned blocks that are shorter than `UNROLL_SIZE`.
         while start < last {
-            let mask = mask32::<REVERT>(lower, upper, _mm256_load_si256(ptr.add(start).cast()));
+            let mask = bitmask32::<REVERT>(lane_mask32::<REVERT>(
+                lo_table,
+                hi_table,
+                top,
+                bits,
+                _mm256_load_si256(ptr.add(start).cast()),
+            ));
             if mask != 0 {
                 return Some(start + mask.trailing_zeros() as usize);
             }
-            start += 32;
+            start += VECTOR_SIZE;
         }
         // 3. Check the final 32 bytes ending at the slice boundary.
-        let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.add(last).cast()));
+        let mask = bitmask32::<REVERT>(lane_mask32::<REVERT>(
+            lo_table,
+            hi_table,
+            top,
+            bits,
+            _mm256_loadu_si256(ptr.add(last).cast()),
+        ));
         if mask != 0 {
             Some(last + mask.trailing_zeros() as usize)
         } else {
@@ -107,9 +202,9 @@ pub(in super::super) fn rtruffle_avx2<const REVERT: bool>(
 
 // Reverse AVX2 scan (walks right -> left; < 32 B uses `rsearch_short`/`mask32_overlap`):
 //
-//   haystack: [  block 3 (32 B)  | ... 32 B aligned loop ... |  block 1 (32 B)  ]
-//             ^ptr               ^ptr+end (32 B aligned)     ^ptr+last (len-32)
-//                  |<-- overlap -->|                         |<-- overlap -->|
+//   haystack: [  block 3 (32 B)  | ... 128 B / 32 B aligned loop ... |  block 1 (32 B)  ]
+//             ^ptr               ^ptr+end (32 B aligned)             ^ptr+last (len-32)
+//                  |<-- overlap -->|                                 |<-- overlap -->|
 #[inline(always)]
 unsafe fn rsearch<const REVERT: bool>(
     lower: __m128i,
@@ -134,24 +229,107 @@ unsafe fn rsearch<const REVERT: bool>(
             };
         }
 
+        let lo_table = _mm256_broadcastsi128_si256(lower);
+        let hi_table = _mm256_broadcastsi128_si256(upper);
+        let top = _mm256_set1_epi8(0b1000_0000u8 as i8);
+        let bits = _mm256_set1_epi64x(u64::from_le_bytes([
+            1 << 0,
+            1 << 1,
+            1 << 2,
+            1 << 3,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 7,
+        ]) as i64);
+
         // 1. Check the last 32 bytes (may be unaligned).
-        let last = len - 32;
-        let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.add(last).cast()));
+        let last = len - VECTOR_SIZE;
+        let mask = bitmask32::<REVERT>(lane_mask32::<REVERT>(
+            lo_table,
+            hi_table,
+            top,
+            bits,
+            _mm256_loadu_si256(ptr.add(last).cast()),
+        ));
         if mask != 0 {
             return Some(last + (31 - mask.leading_zeros()) as usize);
         }
         // 2. Round `ptr + len` down to a 32-byte boundary and walk backwards.
         // `len >= 32` and remainder <= 31, so `end >= 1` (never underflows).
-        let mut end = len - (ptr.add(len) as usize & 0b00011111);
-        while end > 32 {
-            end -= 32;
-            let mask = mask32::<REVERT>(lower, upper, _mm256_load_si256(ptr.add(end).cast()));
+        let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
+        // 4x unrolled aligned loop: merge 4 lane masks and test once with `vptest`.
+        while end > UNROLL_SIZE {
+            end -= UNROLL_SIZE;
+            let v3 = lane_mask32::<REVERT>(
+                lo_table,
+                hi_table,
+                top,
+                bits,
+                _mm256_load_si256(ptr.add(end + VECTOR_SIZE * 3).cast()),
+            );
+            let v2 = lane_mask32::<REVERT>(
+                lo_table,
+                hi_table,
+                top,
+                bits,
+                _mm256_load_si256(ptr.add(end + VECTOR_SIZE * 2).cast()),
+            );
+            let v1 = lane_mask32::<REVERT>(
+                lo_table,
+                hi_table,
+                top,
+                bits,
+                _mm256_load_si256(ptr.add(end + VECTOR_SIZE).cast()),
+            );
+            let v0 = lane_mask32::<REVERT>(
+                lo_table,
+                hi_table,
+                top,
+                bits,
+                _mm256_load_si256(ptr.add(end).cast()),
+            );
+            let any = _mm256_or_si256(_mm256_or_si256(v3, v2), _mm256_or_si256(v1, v0));
+            if _mm256_testz_si256(any, any) == 0 {
+                // At least one byte matched; unpack masks from right to left for the last hit.
+                let m3 = bitmask32::<REVERT>(v3);
+                if m3 != 0 {
+                    return Some(end + VECTOR_SIZE * 3 + (31 - m3.leading_zeros()) as usize);
+                }
+                let m2 = bitmask32::<REVERT>(v2);
+                if m2 != 0 {
+                    return Some(end + VECTOR_SIZE * 2 + (31 - m2.leading_zeros()) as usize);
+                }
+                let m1 = bitmask32::<REVERT>(v1);
+                if m1 != 0 {
+                    return Some(end + VECTOR_SIZE + (31 - m1.leading_zeros()) as usize);
+                }
+                let m0 = bitmask32::<REVERT>(v0);
+                return Some(end + (31 - m0.leading_zeros()) as usize);
+            }
+        }
+        // Clean up the 0..3 remaining aligned blocks ahead of the opening 32-byte block.
+        while end > VECTOR_SIZE {
+            end -= VECTOR_SIZE;
+            let mask = bitmask32::<REVERT>(lane_mask32::<REVERT>(
+                lo_table,
+                hi_table,
+                top,
+                bits,
+                _mm256_load_si256(ptr.add(end).cast()),
+            ));
             if mask != 0 {
                 return Some(end + (31 - mask.leading_zeros()) as usize);
             }
         }
         // 3. Check the first 32 bytes (covers any remaining prefix `0..end`).
-        let mask = mask32::<REVERT>(lower, upper, _mm256_loadu_si256(ptr.cast()));
+        let mask = bitmask32::<REVERT>(lane_mask32::<REVERT>(
+            lo_table,
+            hi_table,
+            top,
+            bits,
+            _mm256_loadu_si256(ptr.cast()),
+        ));
         if mask != 0 {
             Some((31 - mask.leading_zeros()) as usize)
         } else {
@@ -191,14 +369,11 @@ unsafe fn mask32_overlap<const REVERT: bool>(
 }
 
 // Classifies 32 bytes with Truffle and returns a 32-bit mask (bit i = byte i).
-// Same PSHUFB trick as `ssse3::mask16`, widened to two 128-bit lanes.
 #[inline(always)]
 unsafe fn mask32<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m256i) -> u32 {
     // SAFETY: caller verified AVX2 support.
     unsafe {
         let top = _mm256_set1_epi8(0b1000_0000u8 as i8);
-        // Two copies of [1<<0, ..., 1<<7] in each 128-bit lane, mapping
-        // high nibble `h` (0..16) to bit mask `1 << (h & 7)`.
         let bits = _mm256_set1_epi64x(u64::from_le_bytes([
             1 << 0,
             1 << 1,
@@ -209,28 +384,59 @@ unsafe fn mask32<const REVERT: bool>(lower: __m128i, upper: __m128i, bytes: __m2
             1 << 6,
             1 << 7,
         ]) as i64);
-        // Step 1: PSHUFB returns `0` when index bit 7 is 1, else `table[index & 0x0F]`.
-        // - `lower` handles `b < 128` (zeroes `b >= 128`).
-        // - `upper` flips bit 7 (`bytes ^ 0x80`), handling `b >= 128` (zeroes `b < 128`).
-        let lower = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(lower), bytes);
-        let upper = _mm256_shuffle_epi8(
+        bitmask32::<REVERT>(lane_mask32::<REVERT>(
+            _mm256_broadcastsi128_si256(lower),
             _mm256_broadcastsi128_si256(upper),
-            _mm256_xor_si256(bytes, top),
-        );
+            top,
+            bits,
+            bytes,
+        ))
+    }
+}
+
+// Classifies 32 bytes with Truffle into a lane-mask vector whose lane i is nonzero iff
+// byte i matches (for REVERT=false: power of two in 1..=128; for REVERT=true: 0xFF on mismatch).
+// Keeping the result in vector form lets the 4x unrolled loop OR four vectors and check
+// all 128 bytes with one `vptest`, avoiding `vpaddb` and `vpmovmskb` on miss iterations.
+#[inline(always)]
+unsafe fn lane_mask32<const REVERT: bool>(
+    lo_table: __m256i,
+    hi_table: __m256i,
+    top: __m256i,
+    bits: __m256i,
+    bytes: __m256i,
+) -> __m256i {
+    // SAFETY: caller verified AVX2 support.
+    unsafe {
+        // Step 1: PSHUFB returns `0` when index bit 7 is 1, else `table[index & 0x0F]`.
+        let lower = _mm256_shuffle_epi8(lo_table, bytes);
+        let upper = _mm256_shuffle_epi8(hi_table, _mm256_xor_si256(bytes, top));
         // Step 2: compute `b >> 4` via 64-bit shift and clear bit 7 so neighbor spill
         // cannot trigger PSHUFB zeroing (PSHUFB ignores bits 6..4).
         let index = _mm256_andnot_si256(top, _mm256_srli_epi64::<4>(bytes));
         let selected = _mm256_shuffle_epi8(bits, index);
         // Step 3: OR the mutually exclusive `lower`/`upper` bytes, then test `selected`'s bit.
         let member = _mm256_and_si256(_mm256_or_si256(lower, upper), selected);
-        // Step 4: `member` is either `0` (not in set) or `selected` (in set, incl. bit 7).
-        let matches = if REVERT {
+        if REVERT {
             _mm256_cmpeq_epi8(member, _mm256_setzero_si256()) // mismatch: member == 0 -> 0xFF
         } else {
-            _mm256_cmpeq_epi8(member, selected) // find: member == selected -> 0xFF
+            member // find: 0 or power of two in 1..=128
+        }
+    }
+}
+
+// Compresses a `lane_mask32` vector into a 32-bit scalar bitmask (bit i = byte i).
+#[inline(always)]
+unsafe fn bitmask32<const REVERT: bool>(lanes: __m256i) -> u32 {
+    // SAFETY: caller verified AVX2 support.
+    unsafe {
+        let bits = if REVERT {
+            lanes
+        } else {
+            // `0 + 127 = 127` (bit 7 = 0); `(1..=128) + 127 = 128..=255` (bit 7 = 1).
+            _mm256_add_epi8(lanes, _mm256_set1_epi8(0b0111_1111))
         };
-        // Step 5: pack bit 7 of each byte lane into bits 0..31.
-        _mm256_movemask_epi8(matches) as u32
+        _mm256_movemask_epi8(bits) as u32
     }
 }
 
