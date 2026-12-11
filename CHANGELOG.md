@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.4
+
+- Make `Shufti::new`, `Shufti::with_case`, `Truffle::new`, and `Truffle::with_case` `const fn`.
+
 ## 0.0.3
 
 - Implement AVX-512 VBMI kernels for Shufti and Truffle.
