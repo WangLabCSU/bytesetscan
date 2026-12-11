@@ -144,8 +144,8 @@ impl SimdBackend {
                 // avx512vbmi -> avx512bw -> avx512f), except independent features like
                 // popcnt. Builds can still disable individual features via
                 // `-C target-feature=...,-<feature>`, so also check the features required
-                // by each dispatched kernel (Sse4_2 -> ssse3; Avx512/Avx512Vbmi ->
-                // avx512f + avx512bw).
+                // by each dispatched kernel (Sse4_2 -> ssse3; Avx512 -> avx512f + avx512bw;
+                // Avx512Vbmi -> avx512f + avx512bw + avx512vbmi).
                 // https://doc.rust-lang.org/reference/attributes/codegen.html#attributes.codegen.target_feature.x86
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 Self::Ssse3 => cfg!(target_feature = "ssse3"),
@@ -177,8 +177,9 @@ impl SimdBackend {
             // std checks CPU and OS support and caches detected capabilities.
             // std_detect reads each x86 CPUID bit independently without enforcing
             // ISA supersets, so also check the prerequisite features required by each
-            // dispatched kernel (Sse4_2 -> ssse3; Avx512/Avx512Vbmi ->
-            // avx512f + avx512bw) in case a VM masks individual CPUID bits.
+            // dispatched kernel (Sse4_2 -> ssse3; Avx512 -> avx512f + avx512bw;
+            // Avx512Vbmi -> avx512f + avx512bw + avx512vbmi) in case a VM masks
+            // individual CPUID bits.
             // https://doc.rust-lang.org/src/std_detect/detect/os/x86.rs.html
             match self {
                 Self::Fallback => true,
