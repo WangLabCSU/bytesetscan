@@ -102,18 +102,18 @@ unsafe fn search512(t0: __m512i, t1: __m512i, haystack: &[u8]) -> Option<usize> 
 }
 
 // Reverse AVX-512 VBMI entry point. Handles any slice length.
-// Delegates `< 64` bytes to AVX-512BW so single-block scans skip 128 B table expansion.
+// Delegates `<= 64` bytes to AVX-512BW so single-block scans skip 128 B table expansion.
 #[target_feature(enable = "avx512bw,avx512vbmi")]
 pub(in super::super) fn rshufti_avx512vbmi<const REVERT: bool>(
     low: &[u8; 16],
     high: &[u8; 16],
     haystack: &[u8],
 ) -> Option<usize> {
-    if haystack.len() < 64 {
+    if haystack.len() <= 64 {
         return rshufti_avx512::<REVERT>(low, high, haystack);
     }
     // SAFETY: AVX-512BW and AVX-512 VBMI are enabled, both table arrays are 16 bytes,
-    // and `haystack.len() >= 64`.
+    // and `haystack.len() > 64`.
     unsafe {
         let (t0, t1) = build_tables::<REVERT>(
             _mm_loadu_si128(low.as_ptr().cast()),
@@ -123,14 +123,14 @@ pub(in super::super) fn rshufti_avx512vbmi<const REVERT: bool>(
     }
 }
 
-// Reverse 64-byte VBMI scan for `len >= 64` (walks right -> left; 2x unrolled aligned loop):
+// Reverse 64-byte VBMI scan for `len > 64` (walks right -> left; 2x unrolled aligned loop):
 //
 //   haystack: [  first 64 B  | ... 128 B / 64 B aligned loop ... | masked suffix ]
 //             ^ptr           ^ptr+first (64 B aligned)           ^ptr+end (64 B aligned)
 //                 |<-- overlap -->|                              |<-- no overlap -->|
 #[inline(always)]
 unsafe fn rsearch512(t0: __m512i, t1: __m512i, haystack: &[u8]) -> Option<usize> {
-    // SAFETY: caller verified AVX-512BW + AVX-512 VBMI support and `haystack.len() >= 64`.
+    // SAFETY: caller verified AVX-512BW + AVX-512 VBMI support and `haystack.len() > 64`.
     // Masked loads only read memory where `valid` has a 1 bit; full loads stay inside `haystack`.
     unsafe {
         let ptr = haystack.as_ptr();
@@ -148,7 +148,7 @@ unsafe fn rsearch512(t0: __m512i, t1: __m512i, haystack: &[u8]) -> Option<usize>
             }
         }
         // 2. Walk backwards across 64-byte-aligned interior blocks until `end == first`.
-        // Because `len >= 64` and both `first` and `end` are 64-byte aligned,
+        // Because `len > 64` and both `first` and `end` are 64-byte aligned,
         // `end >= first` and `(end - first)` is a multiple of 64.
         // 2x unrolled aligned loop: OR both lane masks so miss iterations run one `vpmovb2m`.
         let first = (VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1))) & (VECTOR_SIZE - 1);

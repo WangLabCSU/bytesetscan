@@ -137,8 +137,8 @@ pub(in super::super) fn rtruffle_avx512<const REVERT: bool>(
 }
 
 // Reverse 64-byte scan for non-empty slices (walks right -> left):
-// - 1..64 bytes: single masked load touching only `0..len`
-// - len >= 64:
+// - 1..=64 bytes: single masked load touching only `0..len`
+// - len > 64:
 //
 //   haystack: [  first 64 B  | ... 128 B / 64 B aligned loop ... |  last 64 B  ]
 //             ^ptr           ^ptr+end (64 B aligned)             ^ptr+last (len-64)
@@ -154,8 +154,8 @@ unsafe fn rsearch512<const REVERT: bool>(
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
-        if len < 64 {
-            // Enable bits 0..len (`1 <= len < 64`, so `64 - len` is in 1..64) and mask out
+        if len <= 64 {
+            // Enable bits 0..len (`1 <= len <= 64`, so `64 - len` is in 0..64) and mask out
             // padded zero lanes after classification.
             let valid = u64::MAX >> (64 - len);
             let mut mask =
@@ -176,7 +176,7 @@ unsafe fn rsearch512<const REVERT: bool>(
             return Some(last + (63 - mask.leading_zeros()) as usize);
         }
         // 2. Round `ptr + len` down to a 64-byte boundary and walk backwards.
-        // `len >= 64` and remainder <= 63, so `end >= 1` (never underflows).
+        // `len > 64` and remainder <= 63, so `end >= 2` (never underflows).
         // 2x unrolled loop merges both 64-bit masks (`kortestq`) to halve branch checks on misses.
         let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
         while end > UNROLL_SIZE {

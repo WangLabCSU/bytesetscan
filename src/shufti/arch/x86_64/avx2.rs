@@ -70,6 +70,9 @@ unsafe fn search<const REVERT: bool>(
                 return Some(mask.trailing_zeros() as usize);
             }
             let last = len - 16;
+            if last == 0 {
+                return None;
+            }
             let mask = mask16_avx2::<REVERT>(low, high, _mm_loadu_si128(ptr.add(last).cast()));
             return if mask != 0 {
                 Some(last + mask.trailing_zeros() as usize)
@@ -227,6 +230,9 @@ unsafe fn rsearch<const REVERT: bool>(
                 // `mask` is u16 zero-extended to u32 (bits 31..16 are 0), so
                 // `31 - leading_zeros()` gives the highest set bit in 0..16.
                 return Some(last + (31 - (mask as u32).leading_zeros()) as usize);
+            }
+            if last == 0 {
+                return None;
             }
             let mask = mask16_avx2::<REVERT>(low, high, _mm_loadu_si128(ptr.cast()));
             return if mask != 0 {

@@ -135,8 +135,8 @@ pub(in super::super) fn rshufti_avx512<const REVERT: bool>(
 }
 
 // Reverse 64-byte scan for non-empty slices (walks right -> left):
-// - 1..64 bytes: single masked load touching only `0..len`
-// - len >= 64:
+// - 1..=64 bytes: single masked load touching only `0..len`
+// - len > 64:
 //
 //   haystack: [  first 64 B  | ... 128 B / 64 B aligned loop ... | masked suffix ]
 //             ^ptr           ^ptr+first (64 B aligned)           ^ptr+end (64 B aligned)
@@ -152,8 +152,8 @@ unsafe fn rsearch512<const REVERT: bool>(
     unsafe {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
-        if len < 64 {
-            // Enable bits 0..len (`1 <= len < 64`, so `64 - len` is in 1..64) and mask out
+        if len <= 64 {
+            // Enable bits 0..len (`1 <= len <= 64`, so `64 - len` is in 0..64) and mask out
             // padded zero lanes after classification.
             let valid = u64::MAX >> (64 - len);
             let mut mask = mask64::<REVERT>(low, high, _mm512_maskz_loadu_epi8(valid, ptr.cast()));

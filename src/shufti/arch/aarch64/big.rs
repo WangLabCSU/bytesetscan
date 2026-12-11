@@ -99,10 +99,13 @@ unsafe fn scan(haystack: &[u8], lane_mask: impl Fn(uint8x16_t) -> uint8x16_t) ->
         if mask != 0 {
             return Some(first_index(mask));
         }
+        let last = len - VECTOR_SIZE;
+        if last == 0 {
+            return None;
+        }
         // 2. Step to the next 16-byte-aligned address (16 bytes ahead if already
         // aligned). Any bytes re-read from block 1 already failed to match.
         let mut start = VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1));
-        let last = len - VECTOR_SIZE;
         // 4x unrolled aligned loop: merge 4 lane masks with `vorrq_u8` so miss iterations run
         // one cross-domain `bitmask` per 64 bytes. Guarding on `len > UNROLL_SIZE` prevents `usize`
         // underflow and ensures `start + UNROLL_SIZE < len` so all 4 loads stay in bounds.
@@ -215,8 +218,11 @@ unsafe fn rscan(haystack: &[u8], lane_mask: impl Fn(uint8x16_t) -> uint8x16_t) -
         if mask != 0 {
             return Some(last + last_index(mask));
         }
+        if last == 0 {
+            return None;
+        }
         // 2. Round `ptr + len` down to a 16-byte boundary and walk backwards.
-        // `len >= 16` and remainder <= 15, so `end >= 1` (never underflows).
+        // `len > 16` and remainder <= 15, so `end >= 2` (never underflows).
         let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
         // 4x unrolled aligned loop: merge 4 lane masks with `vorrq_u8` and run one `bitmask` per 64 B.
         while end > UNROLL_SIZE {

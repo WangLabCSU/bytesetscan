@@ -91,10 +91,13 @@ unsafe fn search<const REVERT: bool>(
         if mask != 0 {
             return Some(mask.trailing_zeros() as usize);
         }
+        let last = len - VECTOR_SIZE;
+        if last == 0 {
+            return None;
+        }
         // 2. Step to the next 32-byte-aligned address (32 bytes ahead if already
         // aligned). Any bytes re-read from block 1 already failed to match.
         let mut start = VECTOR_SIZE - (ptr as usize & (VECTOR_SIZE - 1));
-        let last = len - VECTOR_SIZE;
         // 4x unrolled aligned loop: merge 4 lane masks with `vpor` and test once with `vptest`
         // so miss iterations skip `bitmask32` (`vpaddb` + `vpmovmskb`). Guarding on `len > UNROLL_SIZE`
         // prevents `usize` underflow and ensures `start + UNROLL_SIZE < len` (all 4 loads stay in bounds).
@@ -255,8 +258,11 @@ unsafe fn rsearch<const REVERT: bool>(
         if mask != 0 {
             return Some(last + (31 - mask.leading_zeros()) as usize);
         }
+        if last == 0 {
+            return None;
+        }
         // 2. Round `ptr + len` down to a 32-byte boundary and walk backwards.
-        // `len >= 32` and remainder <= 31, so `end >= 1` (never underflows).
+        // `len > 32` and remainder <= 31, so `end >= 2` (never underflows).
         let mut end = len - (ptr.add(len) as usize & (VECTOR_SIZE - 1));
         // 4x unrolled aligned loop: merge 4 lane masks and test once with `vptest`.
         while end > UNROLL_SIZE {
