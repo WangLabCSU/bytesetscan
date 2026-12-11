@@ -20,11 +20,6 @@ std = []
 [package.metadata.docs.rs]
 all-features = true
 
-[profile.release]
-lto = true
-codegen-units = 1
-strip = "debuginfo"
-
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
 
